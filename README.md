@@ -23,7 +23,7 @@
 ## 🌟 What's New in Kilat v2.0?
 
 - 🚀 **Flagship Foundation Model Released**: [**`AiRukua/150M-Kilat-SMALL-10B`**](https://huggingface.co/AiRukua/150M-Kilat-SMALL-10B) — Pre-trained from scratch on **10 Billion tokens of FineWeb-Edu**.
-- 🧠 **Macro-Synergy Hybrid Topology**: Combines **Global Exponential Decay** (0-byte KV cache recurrent linear attention) + **Latent MLA** (4x compressed KV cache) + **DeepSeekMoE** (8 routed experts, Top-2 active + 1 shared expert).
+- 🧠 **Macro-Synergy Hybrid Topology**: Combines **Global Exponential Decay** ($O(1)$ constant recurrent state, `0 bytes/token` KV-cache growth) + **Latent MLA** (`6×` per-layer KV compression vs MHA) + **DeepSeekMoE** (8 routed experts, Top-2 active + 1 shared expert).
 - 🛡️ **Active ML Chaos Engineering**: Built-in non-destructive fault injection (`kilat chaos` with 8 core training scenarios `C-01..C-08` + 8 Hugging Face resilience scenarios `HFC-01..HFC-08`).
 - ⚡ **Seamless Hugging Face Hub Integration**: Direct inference with `AutoModelForCausalLM.from_pretrained("AiRukua/150M-Kilat-SMALL-10B", trust_remote_code=True)`.
 
@@ -34,17 +34,17 @@
 Most existing LLM frameworks assume you have a cluster of 8x H100 GPUs. Trying to train or fine-tune models on consumer hardware (such as an RTX 3060/4060 laptop GPU, or a free Google Colab T4) usually leads to **`CUDA Out of Memory (OOM)`**.
 
 **Kilat** (*Indonesian: lightning*) is engineered from the ground up for **maximum efficiency, numerical proof, and hardware accessibility**:
-1. **$O(N)$ Global Exponential Decay Contextualizer (Even Layers)**: Hardware-accelerated recurrent linear scan. **Requires EXACTLY 0 BYTES of KV-Cache.**
-2. **Latent Multi-Head Latent Attention (MLA) (Odd Layers)**: Low-rank joint key-value compression with Decoupled RoPE, dedicating 100% capacity to associative memory retrieval.
+1. **$O(N)$ Global Exponential Decay Contextualizer (Even Layers)**: Hardware-accelerated recurrent linear scan with a constant $O(1)$ state (`1.5 KB`/layer in FP32 at `D=384, B=1`) and **0 bytes/token KV-cache growth**.
+2. **Latent Multi-Head Latent Attention (MLA) (Odd Layers)**: Low-rank joint key-value compression (`latent_dim=96` + `rope_head_dim=32`) with Decoupled RoPE, compressing KV-cache `6×` per layer vs standard MHA.
 3. **Fine-Grained DeepSeekMoE**: 1 shared expert + 8 routed experts with loss-free dynamic bias balancing, giving 151.5M parameter capacity while computing only **~66.5M active parameters per token**.
 
-| Metric | Standard Transformer | Kilat Macro-Synergy | Real-World Benefit |
+| Metric (150M Config: `L=12, D=384, H=6`, BF16) | Standard MHA Transformer | Kilat Macro-Synergy | Real-World Benefit |
 | :--- | :---: | :---: | :--- |
-| **KV-Cache Size ($N=2048$)** | $1,024\text{ KB}$ | **$160\text{ KB}$** | 🚀 **$6.4\times$ less VRAM** |
-| **KV-Cache Size ($N=8192$)** | $4,096\text{ KB}$ | **$640\text{ KB}$** | 🚀 **$6.4\times$ less VRAM** |
-| **Prefill Throughput ($N=512$)** | $269,000\text{ tok/s}$ | **$423,808\text{ tok/s}$** | ⚡ **$+59\%$ faster prefill** |
-| **Associative Recall (MQAR)** | Stagnates | **$99.76\%$** | 🎯 **High retrieval accuracy** |
-| **Peak VRAM ($N=4096$, T4 15GB)** | ❌ OOM (LLaMA-3) | ✅ **4.10–4.75 GB** | Run long context on consumer GPUs |
+| **KV-Cache Size (`B=1, N=2048`)** | `36.00 MB` | **`3.01 MB`** (`9 KB` decay + `3.00 MB` MLA) | 🚀 **`12.0×` smaller KV-cache** (`4.0×` vs 3:1 GQA) |
+| **KV-Cache Size (`B=1, N=8192`)** | `144.00 MB` | **`12.01 MB`** (`9 KB` decay + `12.00 MB` MLA) | 🚀 **`12.0×` smaller KV-cache** (`4.0×` vs 3:1 GQA) |
+| **Training Throughput (`N=2048, B=16`, Blackwell)** | ~113k tok/s (HF LLaMA-3) | **~290k+ tok/s** (Kilat MoE) | ⚡ **`>2.5×` faster** (`>2.2×` vs HF Mixtral) |
+| **Associative Recall (MQAR, micro cert)** | High (Quadratic Attention) | **`99.76%`** (vs pure linear decay stagnation) | 🎯 **Retains recall with 50% linear layers** |
+| **Training Peak VRAM (`N=4096, B=8`, Blackwell)** | ~41 GB (HF LLaMA-3) / ~45 GB (Mixtral) | **~15 GB** (Kilat MoE) / **~12.5 GB** (Dense) | 🔥 **`~3×` less training VRAM** |
 
 ---
 
