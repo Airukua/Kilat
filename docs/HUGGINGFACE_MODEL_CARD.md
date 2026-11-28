@@ -209,15 +209,19 @@ where gate weights $g_i(x) = \operatorname{Softmax}(\text{Top-}K(x W_g))$ are ba
 
 ---
 
-## 📊 Pre-Training Details
+## 📊 Pre-Training Details & Telemetry
 
-- **Dataset**: [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (educational web dump filtered for high-quality scientific, mathematical, and explanatory prose).
-- **Token Volume**: **10,000,000,000 tokens** (10 Billion tokens, single pass, zero duplication).
-- **Optimizer**: AdamW ($\beta_1 = 0.9, \beta_2 = 0.95, \epsilon = 10^{-8}$, weight decay = $0.1$).
-- **Learning Rate**: Peak $6.0 \times 10^{-4}$ with Warmup-Stable-Decay schedule.
-- **Precision**: Mixed Precision BF16 with FP32 residual scaling and Master Weights.
-- **Batch Size**: 512,000 tokens per global step ($B_{\text{batch}} = 256, S = 2048$).
-- **Gradient Clipping**: Global L2 norm clipped at $1.0$.
+- **Hardware**: 1× **NVIDIA RTX PRO 6000 Blackwell Server Edition** (96 GB, BF16 Tensor Core)
+- **Dataset**: [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) (`10B` tokens, single-pass, zero duplication)
+- **Optimizer**: Fused CUDA AdamW ($\beta_1 = 0.9, \beta_2 = 0.95, \epsilon = 10^{-8}$, weight decay = $0.05$)
+- **Schedule**: Warmup-Stable-Decay (`WSDLR`, peak LR $4.0 \times 10^{-4}$, `16,954` steps)
+- **Batch Size**: `589,824` tokens/step (`micro_batch=96 × grad_accum=3 = 288`, $S = 2048$)
+- **Precision & Throughput**: Mixed Precision **BF16**, sustained **~320,000 tok/s** (~8.7 hours total)
+- **Final Telemetry**: Train/Eval Loss **~3.0** (`PPL ~20`), MoE normalized router entropy **~1.00** (uniform expert utilization), and natural multi-timescale Global Decay specialization ($\lambda_{\min} \approx 0.54$ for local syntax, $\lambda_{\max} \approx 0.97$ for long-horizon context)
+
+<p align="center">
+  <img src="https://raw.githubusercontent.com/Airukua/Kilat/main/images/kilat_150m_10b_telemetry.jpg" alt="Kilat 150M MoE 10B Training Telemetry Overview" width="840" />
+</p>
 
 ---
 
