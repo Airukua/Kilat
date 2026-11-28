@@ -139,7 +139,8 @@ outputs = model.generate(
     top_k=50,
     repetition_penalty=1.18,
     no_repeat_ngram_size=3,
-    use_cache=False,
+    use_cache=True,
+    eos_token_id=tokenizer.eos_token_id,
     pad_token_id=tokenizer.eos_token_id,
 )
 
