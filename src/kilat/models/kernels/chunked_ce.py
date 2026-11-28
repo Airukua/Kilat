@@ -253,11 +253,12 @@ def _chunked_ce_forward_impl(
 
         total_nll = nll_all.sum().to(loss_dtype)
         total_z_sum = z_all.sum().to(loss_dtype) if has_z else torch.zeros((), device=hidden.device, dtype=loss_dtype)
-        grad_w_out = (
-            (grad_w_pad[:V].contiguous() if v_pad > V else grad_w_pad)
-            if grad_w_pad is not None
-            else empty_gw
-        )
+        if grad_w_pad is None:
+            grad_w_out = empty_gw
+        elif v_pad > V:
+            grad_w_out = grad_w_pad[:V].contiguous()
+        else:
+            grad_w_out = grad_w_pad
     else:
         # Pure PyTorch analytical path (CPU, FP32, FP64 gradcheck, or non-Triton builds).
         # Analytical softmax gradient avoids nested torch.autograd.grad (opcheck/compile safe).

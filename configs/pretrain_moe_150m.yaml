@@ -2,7 +2,7 @@
 # Kilat Production Config: 150M DeepSeekMoE on FineWeb-Edu (`pretrain_moe_150m.yaml`)
 # ==============================================================================
 # Architecture : Hybrid Global Decay (O(1)) + Latent MLA + DeepSeekMoE (Top-2/8 + 1 Shared)
-# Target Scale : 151.0M Total Parameters (~59.5M Active per token)
+# Target Scale : 151.5M Total Parameters (~66.5M Active per token)
 # Token Budget : 10,000,000,000 tokens (10B x 1 epoch - Single Pass, Zero Data Repetition)
 # Hardware     : 1x NVIDIA A100 80GB (ETA: ~7.9 hours)
 # Launch CLI   : kilat train --config configs/pretrain_moe_150m.yaml

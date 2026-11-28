@@ -42,7 +42,7 @@ widget:
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Architecture: Kilat v2.0](https://img.shields.io/badge/Architecture-Kilat%20Macro--Synergy-orange.svg)](#architecture-specifications)
 [![Tokens: 10B FineWeb-Edu](https://img.shields.io/badge/Tokens-10B%20FineWeb--Edu-green.svg)](#pre-training-details)
-[![Parameters: 151M Total / 59.5M Active](https://img.shields.io/badge/Parameters-151M%20Total%20%7C%2059.5M%20Active-purple.svg)](#model-specifications)
+[![Parameters: 151.5M Total / 66.5M Active](https://img.shields.io/badge/Parameters-151.5M%20Total%20%7C%2066.5M%20Active-purple.svg)](#model-specifications)
 
 </div>
 
@@ -55,7 +55,7 @@ widget:
 2. **Latent Multi-Head Latent Attention (MLA)** for compressed key-value representations (inspired by DeepSeek-V2).
 3. **Fine-Grained Mixture of Experts (DeepSeekMoE)** featuring 8 routed experts (Top-2 active) and 1 dedicated shared expert.
 
-Trained from scratch on **10 Billion tokens** of high-quality educational web text ([FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)), Kilat SMALL 10B delivers dense-model capacity (~151M parameters) while consuming compute equivalent to only **~59.5M active parameters per token**.
+Trained from scratch on **10 Billion tokens** of high-quality educational web text ([FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)), Kilat SMALL 10B delivers dense-model capacity (~151.5M parameters) while consuming compute equivalent to only **~66.5M active parameters per token**.
 
 > ⚠️ **Important Notice on Base Models**:  
 > This checkpoint is a **raw pre-trained foundation model**, **NOT an instruction-tuned or chat assistant**. It does not use conversational templates (`<|user|>`, `<|assistant|>`). It is designed for **continuous text completion** and serves as the ideal foundation for **Supervised Fine-Tuning (SFT)**, **Direct Preference Optimization (DPO)**, or **Domain Adaptation**.
@@ -172,8 +172,8 @@ Kilat implements a **Macro-Synergy Hybrid Topology** that decouples long-range s
 
 | Hyperparameter | Value | Description |
 | :--- | :---: | :--- |
-| **Total Parameters ($\Phi_{\text{total}}$)** | **150,996,480 (~151M)** | Full weights stored in memory / safetensors |
-| **Active Parameters ($\Phi_{\text{active}}$)** | **59,510,784 (~59.5M)** | Effective parameters computed per token |
+| **Total Parameters ($\Phi_{\text{total}}$)** | **151,466,340 (~151.5M)** | Full weights stored in memory / safetensors |
+| **Active Parameters ($\Phi_{\text{active}}$)** | **66,531,684 (~66.5M)** | Effective parameters computed per token |
 | **Number of Layers ($L$)** | **12** | 6 Global Decay layers + 6 Latent MLA layers |
 | **Hidden Dimension ($d_{\text{model}}$)** | **384** | Internal representation width |
 | **Attention Heads ($H$)** | **6** | Head dimension $d_{\text{head}} = 64$ |

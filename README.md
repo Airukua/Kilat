@@ -36,7 +36,7 @@ Most existing LLM frameworks assume you have a cluster of 8x H100 GPUs. Trying t
 **Kilat** (*Indonesian: lightning*) is engineered from the ground up for **maximum efficiency, numerical proof, and hardware accessibility**:
 1. **$O(N)$ Global Exponential Decay Contextualizer (Even Layers)**: Hardware-accelerated recurrent linear scan. **Requires EXACTLY 0 BYTES of KV-Cache.**
 2. **Latent Multi-Head Latent Attention (MLA) (Odd Layers)**: Low-rank joint key-value compression with Decoupled RoPE, dedicating 100% capacity to associative memory retrieval.
-3. **Fine-Grained DeepSeekMoE**: 1 shared expert + 8 routed experts with loss-free dynamic bias balancing, giving 151M parameter capacity while computing only **~59.5M active parameters per token**.
+3. **Fine-Grained DeepSeekMoE**: 1 shared expert + 8 routed experts with loss-free dynamic bias balancing, giving 151.5M parameter capacity while computing only **~66.5M active parameters per token**.
 
 | Metric | Standard Transformer | Kilat Macro-Synergy | Real-World Benefit |
 | :--- | :---: | :---: | :--- |
@@ -85,6 +85,8 @@ Measured end-to-end (**forward + backward + fused AdamW step**) on a free **Goog
 | **Kilat v2.0 MoE (151M)** | 2.80 GB | 3.32 GB | 3.81 GB | **4.75 GB** | **2,416.4 tok/s** |
 
 > **Why Kilat stays under 5 GB even at `N=4096`**: Kilat combines single-pass **Chunked Linear Cross-Entropy** (`use_chunked_loss="auto"`), $O(1)$-state **Triton Chunked Global Decay**, and compressed **Latent MLA**, cutting peak training VRAM by **2.0×–2.85×** vs Hugging Face models without even enabling gradient checkpointing.
+>
+> *Note*: The T4 table above was measured on commit `b069036` prior to the fused 3D `RoutedSwiGLUExperts`, fused Triton CE, and AMP root-cause upgrades (`6e1eb49`). Re-run [`notebooks/kilat_vs_hf_benchmark_colab.ipynb`](notebooks/kilat_vs_hf_benchmark_colab.ipynb) or [`notebooks/kilat_vs_hf_benchmark_marimo.py`](notebooks/kilat_vs_hf_benchmark_marimo.py) to benchmark the latest runtime on your GPU.
 
 ---
 
@@ -94,8 +96,8 @@ Our flagship foundation model is available on Hugging Face Hub: [**`AiRukua/150M
 
 | Specification | Value |
 | :--- | :--- |
-| **Total Parameters** | **150,996,480 (~151M)** |
-| **Active Parameters / Token** | **59,510,784 (~59.5M)** |
+| **Total Parameters** | **151,466,340 (~151.5M)** |
+| **Active Parameters / Token** | **66,531,684 (~66.5M)** |
 | **Architecture** | Hybrid Global Decay + Latent MLA + DeepSeekMoE |
 | **Layers / Heads / Width** | 12 Layers / 6 Heads / 384 Dim (Latent Dim 96) |
 | **Experts Configuration** | 8 Routed Experts (Top-2 Active) + 1 Shared Expert |

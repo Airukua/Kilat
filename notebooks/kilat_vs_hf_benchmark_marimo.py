@@ -422,6 +422,7 @@ def _(
 
 @app.cell
 def _(
+    AMP_DTYPE,
     GPU_NAME,
     GPU_PROPS,
     PRECISION_STR,
@@ -532,6 +533,13 @@ def _(
                 seed=42,
             )
             _tr = KilatTrainer(model=_m, args=_args, train_dataloader=_dl)
+            if use_compile:
+                # Warm up TorchInductor per-block compilation once so Suite 2 measures steady-state speed
+                _warm = torch.randint(0, VOCAB_SIZE, (_bs, _seq_len), device="cuda", dtype=torch.long)
+                with torch.autocast(device_type="cuda", dtype=AMP_DTYPE):
+                    _tr.model(input_ids=_warm, labels=_warm, return_logits=False).loss.backward()
+                _tr.model.zero_grad(set_to_none=True)
+                del _warm
             torch.cuda.synchronize()
             torch.cuda.reset_peak_memory_stats()
             _t0 = time.perf_counter()

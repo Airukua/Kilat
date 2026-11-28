@@ -20,7 +20,15 @@ from kilat.utils.validators import (
     validate_tensor_rank,
 )
 
-_GROUPED_MM_FN = getattr(F, "grouped_mm", getattr(torch, "_grouped_mm", None))
+_EXPERTS_IMPL_KEY = "experts_implementation"
+_IMPL_AUTO = "auto"
+_IMPL_EAGER = "eager"
+_IMPL_GROUPED_MM = "grouped_mm"
+_IMPL_BATCHED_MM = "batched_mm"
+_VALID_EXPERTS_IMPLS = (_IMPL_AUTO, _IMPL_EAGER, _IMPL_GROUPED_MM, _IMPL_BATCHED_MM)
+ExpertsImplementation = Literal["auto", "eager", "grouped_mm", "batched_mm"]
+
+_GROUPED_MM_FN = getattr(F, _IMPL_GROUPED_MM, getattr(torch, "_grouped_mm", None))
 _compiler_disable = getattr(getattr(torch, "compiler", None), "disable", lambda fn: fn)
 
 
@@ -199,8 +207,8 @@ class DeepSeekMoE(nn.Module):
         super().__init__()
         renormalize_topk: bool = kwargs.pop("renormalize_topk", True)
         bias_update_speed: float = kwargs.pop("bias_update_speed", 1e-3)
-        experts_implementation: Literal["auto", "eager", "grouped_mm", "batched_mm"] = kwargs.pop(
-            "experts_implementation", "auto"
+        experts_implementation: ExpertsImplementation = kwargs.pop(
+            _EXPERTS_IMPL_KEY, _IMPL_AUTO
         )
         debug_nan_checks: bool = kwargs.pop("debug_nan_checks", False)
         validate_positive_int("dim", dim)
@@ -211,7 +219,7 @@ class DeepSeekMoE(nn.Module):
         validate_less_equal("active_experts", active_experts, num_routed_experts)
         validate_probability("dropout", dropout)
         validate_choice("router_balance_mode", router_balance_mode, ("aux_loss", "bias_free"))
-        validate_choice("experts_implementation", experts_implementation, ("auto", "eager", "grouped_mm", "batched_mm"))
+        validate_choice(_EXPERTS_IMPL_KEY, experts_implementation, _VALID_EXPERTS_IMPLS)
         if bias_update_speed < 0.0:
             raise ValueError(f"bias_update_speed must be >= 0.0, got {bias_update_speed}")
 
@@ -433,17 +441,17 @@ class DeepSeekMoE(nn.Module):
 
     def _select_dispatch_backend(self, x_routed: torch.Tensor, num_tokens: int) -> str:
         impl = self.experts_implementation
-        if impl == "grouped_mm":
+        if impl == _IMPL_GROUPED_MM:
             if _GROUPED_MM_FN is not None and x_routed.is_cuda and x_routed.dtype == torch.bfloat16:
-                return "grouped_mm"
-            return "eager"
-        if impl == "batched_mm":
-            return "batched_mm"
-        if impl == "eager":
-            return "eager"
+                return _IMPL_GROUPED_MM
+            return _IMPL_EAGER
+        if impl == _IMPL_BATCHED_MM:
+            return _IMPL_BATCHED_MM
+        if impl == _IMPL_EAGER:
+            return _IMPL_EAGER
         # "auto" selection:
         if not self.training and x_routed.is_cuda and num_tokens <= 32 and self.dropout == 0.0:
-            return "batched_mm"
+            return _IMPL_BATCHED_MM
         if (
             x_routed.dtype == torch.bfloat16
             and num_tokens > 32
@@ -451,8 +459,8 @@ class DeepSeekMoE(nn.Module):
             and self.routed_experts.hidden_dim % 8 == 0
             and _is_native_grouped_mm_device(x_routed.device)
         ):
-            return "grouped_mm"
-        return "eager"
+            return _IMPL_GROUPED_MM
+        return _IMPL_EAGER
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         validate_tensor_rank(x, 3, "x")
@@ -501,11 +509,11 @@ class DeepSeekMoE(nn.Module):
         x_routed = x_flat if x_flat.dtype == compute_dtype else x_flat.to(compute_dtype)
         if num_tokens > 0:
             backend = self._select_dispatch_backend(x_routed, num_tokens)
-            if backend == "grouped_mm":
+            if backend == _IMPL_GROUPED_MM:
                 routed_output = self._run_grouped_mm_dispatch(
                     x_routed, flat_expert_ids, flat_weights, counts, K_eff
                 )
-            elif backend == "batched_mm":
+            elif backend == _IMPL_BATCHED_MM:
                 routed_output = self._run_batched_mm_dispatch(
                     x_routed, flat_expert_ids, flat_weights, K_eff
                 )
@@ -580,8 +588,8 @@ class FeedForward(nn.Module):
         device_balance_coef: float = kwargs.pop("device_balance_coef", 0.001)
         router_balance_mode: Literal["aux_loss", "bias_free"] = kwargs.pop("router_balance_mode", "aux_loss")
         bias_update_speed: float = kwargs.pop("bias_update_speed", 1e-3)
-        experts_implementation: Literal["auto", "eager", "grouped_mm", "batched_mm"] = kwargs.pop(
-            "experts_implementation", "auto"
+        experts_implementation: ExpertsImplementation = kwargs.pop(
+            _EXPERTS_IMPL_KEY, _IMPL_AUTO
         )
         debug_nan_checks: bool = kwargs.pop("debug_nan_checks", False)
         if config is not None:
@@ -597,7 +605,7 @@ class FeedForward(nn.Module):
             device_balance_coef = float(getattr(config, "device_balance_coef", 0.0))
             router_balance_mode = getattr(config, "router_balance_mode", "aux_loss")
             bias_update_speed = float(getattr(config, "bias_update_speed", 1e-3))
-            experts_implementation = getattr(config, "experts_implementation", "auto")
+            experts_implementation = getattr(config, _EXPERTS_IMPL_KEY, _IMPL_AUTO)
             debug_nan_checks = bool(getattr(config, "debug_nan_checks", False))
 
         if dim is None:
