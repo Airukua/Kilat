@@ -1,0 +1,109 @@
+# ==============================================================================
+# Kilat Production Config: 500M DeepSeekMoE on FineWeb-Edu 30B (`pretrain_moe_500m.yaml`)
+# ==============================================================================
+# Architecture : Hybrid Global Decay (O(1)) + Latent MLA + DeepSeekMoE (Top-2/16 + 1 Shared)
+# Target Scale : ~519M Total Parameters (~132M Active per token, ~74.6% sparsity)
+# Token Budget : 30,000,000,000 tokens (30B x 1 epoch, zero data repetition)
+# Dataset      : karpathy/fineweb-edu-100B-gpt2-token-shards (shards 000001..000300, llm.c .bin)
+# Relay Mode   : Designed for 11h wall-clock sessions with private HF checkpoint sync
+# Launch CLI   : kilat train --config configs/pretrain_moe_500m.yaml
+# ==============================================================================
+
+experiment:
+  name: kilat-moe-500m-30b
+  description: 500M DeepSeekMoE (Top-2/16+1) Pre-training on FineWeb-Edu 30B Tokens (Relay Mode)
+  tags: ["moe", "deepseek-moe", "mla", "global-decay", "fineweb-edu", "wsdlr", "500m", "30b", "relay"]
+
+model:
+  vocab_size: 50257
+  n_embd: 640
+  n_layer: 15
+  n_head: 10
+  max_position_embeddings: 2048
+
+  recall_ratio: 0.5
+  latent_dim: 160
+  attn_drop: 0.0
+
+  use_rope: true
+  rope_head_dim: 32
+  rope_base: 10000.0
+
+  # DeepSeekMoE Topology: Top-2 of 16 routed + 1 always-on shared expert (d_ff=960, 64-aligned)
+  ffn_mode: moe
+  ff_mult: 1.5
+  ffn_dropout: 0.0
+  num_experts: 16
+  active_experts: 2
+  num_shared_experts: 1
+  fine_grained_factor: 1
+  aux_loss_coef: 0.01
+  device_balance_coef: 0.0
+  router_balance_mode: bias_free
+  bias_update_speed: 0.001
+
+  embd_drop: 0.0
+  resid_drop: 0.0
+  pad_token_id: 0
+  bos_token_id: 50256
+  eos_token_id: 50256
+  tie_word_embeddings: true
+  use_cache: false
+  initializer_range: 0.01
+  norm_eps: 1.0e-6
+  debug_nan_checks: false
+
+tokenizer:
+  tokenizer_type: gpt2
+  tokenizer_name_or_path: gpt2
+  use_fast: true
+  local_files_only: false
+
+dataloader:
+  dataset_format: memmap
+  train_data_path: ./data_fineweb_edu_30b/edu_fineweb_train_*.bin
+  eval_data_path: ./data_fineweb_edu_30b/edu_fineweb_val_000000.bin
+  train_batch_size: 32
+  eval_batch_size: 32
+  max_seq_length: 2048
+  truncation: right
+  use_packing: false
+  num_workers: 4
+  pin_memory: true
+  drop_last: true
+  use_distributed_sampler: true
+  distributed_shuffle: true
+
+training:
+  output_dir: ./checkpoints/moe_500m_30b
+  resume_from_checkpoint: null
+  reset_dataloader_on_resume: true
+  max_duration_hours: 10.8
+  save_checkpoints: true
+  atomic_checkpoint: true
+  training_mode: steps
+  # 30,000,000,000 / (256 * 2048) = 57,220 optimizer steps
+  max_steps: 57220
+  num_train_epochs: 1
+  warmup_steps: 1500
+  learning_rate: 3.0e-4
+  beta1: 0.9
+  beta2: 0.95
+  epsilon: 1.0e-8
+  weight_decay: 0.05
+  gradient_accumulation_steps: 8
+  max_grad_norm: 1.0
+  scheduler_type: wsdlr
+  scheduler_kwargs:
+    # 15% cooldown (~4.5B tokens) in the final session
+    num_decay_steps: 8583
+  precision: bf16
+  logging_steps: 50
+  eval_steps: 1500
+  eval_max_batches: 100
+  save_steps: 1500
+  save_total_limit: 2
+  early_stopping_patience: 20
+  report_to: "none"
+  run_name: kilat-500m-moe-fineweb-30b
+  seed: 42

@@ -485,14 +485,16 @@ class KilatTrainer:
 
         # ─── Main training loop (mode‑specific) ──────────────────────────
         train_start = time.monotonic()
+        self._train_start_time = train_start
+        self._stopped_by_duration = False
 
         if args.training_mode == "epochs":
             self._train_by_epochs()
         else:
             self._train_by_steps()
 
-        # ─── Final checkpoint (always saved, tagged as "final") ───────────
-        if args.save_checkpoints:
+        # ─── Final checkpoint (skip if stopped early by max_duration_hours; step ckpt already saved) ─
+        if args.save_checkpoints and not self._stopped_by_duration:
             self._save("final")
 
         # ─── Notify callbacks that training has finished ─────────────────
@@ -620,7 +622,11 @@ class KilatTrainer:
         cycle_epoch = int(self.state.epoch)
         set_dataloader_epoch(self.train_dataloader, cycle_epoch)
 
-        if isinstance(resumed_dl, dict) and resumed_dl.get(_KEY_EPOCH_ITER_RNG_STATE) is not None:
+        if (
+            not getattr(args, "reset_dataloader_on_resume", False)
+            and isinstance(resumed_dl, dict)
+            and resumed_dl.get(_KEY_EPOCH_ITER_RNG_STATE) is not None
+        ):
             # Deterministic exact-batch fast-forward to preserve bitwise RNG + sampler parity
             post_step_rng = capture_rng_state()
             self._epoch_iter_rng_state = resumed_dl[_KEY_EPOCH_ITER_RNG_STATE]
@@ -636,6 +642,8 @@ class KilatTrainer:
             restore_rng_state(post_step_rng)
             object.__setattr__(self.state, "_resumed_dataloader_state", None)
         else:
+            if resumed_dl is not None:
+                object.__setattr__(self.state, "_resumed_dataloader_state", None)
             self._epoch_iter_rng_state = capture_rng_state()
             self._batches_in_current_cycle = 0
             data_iter = iter(self.train_dataloader)
@@ -724,7 +732,11 @@ class KilatTrainer:
 
         resumed_dl = getattr(self.state, "_resumed_dataloader_state", None)
         skip_batches = 0
-        if isinstance(resumed_dl, dict) and resumed_dl.get(_KEY_EPOCH_ITER_RNG_STATE) is not None:
+        if (
+            not getattr(args, "reset_dataloader_on_resume", False)
+            and isinstance(resumed_dl, dict)
+            and resumed_dl.get(_KEY_EPOCH_ITER_RNG_STATE) is not None
+        ):
             post_step_rng = capture_rng_state()
             self._epoch_iter_rng_state = resumed_dl[_KEY_EPOCH_ITER_RNG_STATE]
             restore_rng_state(self._epoch_iter_rng_state)
@@ -739,6 +751,8 @@ class KilatTrainer:
             restore_rng_state(post_step_rng)
             object.__setattr__(self.state, "_resumed_dataloader_state", None)
         else:
+            if resumed_dl is not None:
+                object.__setattr__(self.state, "_resumed_dataloader_state", None)
             self._epoch_iter_rng_state = capture_rng_state()
             self._batches_in_current_cycle = 0
             raw_iter = iter(self.train_dataloader)
@@ -1224,9 +1238,30 @@ class KilatTrainer:
             self._handle_evaluation(metrics)
 
         # Step‑based checkpoint
+        saved_this_step = False
         if should_save(state, args.save_steps) and args.save_checkpoints:
             self._save(step=state.global_step)
             prune_checkpoints(args.output_dir, args.save_total_limit)
+            saved_this_step = True
+
+        # Wall-clock relay budget: graceful exit with guaranteed step checkpoint before hard cap
+        max_duration_hours = getattr(args, "max_duration_hours", None)
+        train_start = getattr(self, "_train_start_time", None)
+        if (
+            max_duration_hours is not None
+            and train_start is not None
+            and (time.monotonic() - train_start) >= float(max_duration_hours) * 3600.0
+        ):
+            logger.info(
+                "Wall-clock budget %.2fh reached at step %d — saving checkpoint and stopping gracefully.",
+                float(max_duration_hours),
+                state.global_step,
+            )
+            if args.save_checkpoints and not saved_this_step:
+                self._save(step=state.global_step)
+                prune_checkpoints(args.output_dir, args.save_total_limit)
+            self._stopped_by_duration = True
+            self.control.should_training_stop = True
 
     def _log(self, logs: dict[str, Any]) -> None:
         """

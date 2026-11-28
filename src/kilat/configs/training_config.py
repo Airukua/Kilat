@@ -84,8 +84,14 @@ class TrainingConfig:
     ):
         # ---- I/O ----
         resume_from_checkpoint: Optional[str] = kwargs.pop("resume_from_checkpoint", None)
+        reset_dataloader_on_resume: bool = kwargs.pop("reset_dataloader_on_resume", False)
+        max_duration_hours: Optional[float] = kwargs.pop("max_duration_hours", None)
         save_checkpoints: bool = kwargs.pop("save_checkpoints", True)
         atomic_checkpoint: bool = kwargs.pop("atomic_checkpoint", True)
+        if max_duration_hours is not None and float(max_duration_hours) <= 0.0:
+            raise ValueError(
+                f"max_duration_hours must be > 0 when set, got {max_duration_hours!r}."
+            )
 
         # ---- Optimisation ----
         beta1: float = kwargs.pop("beta1", 0.9)
@@ -243,6 +249,10 @@ class TrainingConfig:
         # I/O
         self.output_dir = output_dir
         self.resume_from_checkpoint = resume_from_checkpoint
+        self.reset_dataloader_on_resume = bool(reset_dataloader_on_resume)
+        self.max_duration_hours: Optional[float] = (
+            None if max_duration_hours is None else float(max_duration_hours)
+        )
         self.save_checkpoints = save_checkpoints
         self.atomic_checkpoint = atomic_checkpoint
         
@@ -317,6 +327,8 @@ class TrainingConfig:
         return {
             "output_dir": self.output_dir,
             "resume_from_checkpoint": self.resume_from_checkpoint,
+            "reset_dataloader_on_resume": self.reset_dataloader_on_resume,
+            "max_duration_hours": self.max_duration_hours,
             "save_checkpoints": self.save_checkpoints,
             "atomic_checkpoint": self.atomic_checkpoint,
             "training_mode": self.training_mode,

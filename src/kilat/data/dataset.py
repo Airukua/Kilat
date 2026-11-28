@@ -49,6 +49,37 @@ def _check_index_bounds(idx: int, length: int) -> None:
         raise IndexError(f"Index {idx} out of range [0, {length - 1}].")
 
 
+_LLMC_BIN_MAGIC = 20240520
+_LLMC_BIN_VERSION = 1
+_LLMC_BIN_HEADER_INTS = 256
+_LLMC_BIN_HEADER_BYTES = _LLMC_BIN_HEADER_INTS * 4
+
+
+def _open_memmap_file(file_path: str, dtype: np.dtype) -> np.ndarray:
+    """Open a ``.npy`` or ``.bin`` memmap, auto-detecting ``llm.c`` uint16 shard headers."""
+    if file_path.endswith(".npy"):
+        return np.load(file_path, mmap_mode="r")
+    file_size = os.path.getsize(file_path)
+    if file_size >= _LLMC_BIN_HEADER_BYTES:
+        header = np.fromfile(file_path, dtype=np.int32, count=3)
+        if int(header[0]) == _LLMC_BIN_MAGIC and int(header[1]) == _LLMC_BIN_VERSION:
+            num_tokens = int(header[2])
+            expected_bytes = _LLMC_BIN_HEADER_BYTES + num_tokens * 2
+            if num_tokens <= 0 or expected_bytes > file_size:
+                raise ValueError(
+                    f"Corrupted llm.c shard '{file_path}': header claims {num_tokens} uint16 tokens "
+                    f"({expected_bytes}B), but file size is {file_size}B."
+                )
+            return np.memmap(
+                file_path,
+                dtype=np.uint16,
+                mode="r",
+                offset=_LLMC_BIN_HEADER_BYTES,
+                shape=(num_tokens,),
+            )
+    return np.memmap(file_path, dtype=dtype, mode="r")
+
+
 def _discover_memmap_files(path: str) -> List[str]:
     """
     Return a sorted list of all .npy / .bin files under ``path`` or from a pattern.
@@ -285,9 +316,8 @@ class PretrainingDataset(Dataset):
             if not os.path.exists(file_path):
                 raise FileNotFoundError(f"Memmap file not found: {file_path}")
             
-            # Memory-map the file
-            mmap = np.load(file_path, mmap_mode='r') if file_path.endswith(".npy") else \
-                   np.memmap(file_path, dtype=dtype, mode='r')
+            # Memory-map the file (.npy, llm.c .bin with 1024B header, or raw .bin)
+            mmap = _open_memmap_file(file_path, dtype)
             
             self._memmap_files.append(mmap)
             total_tokens += len(mmap)
@@ -329,8 +359,7 @@ class PretrainingDataset(Dataset):
         """
         if not os.path.exists(path):
             raise FileNotFoundError(f"Memmap file not found: {path}")
-        self._single_memmap = np.load(path, mmap_mode="r") if path.endswith(".npy") else \
-                              np.memmap(path, dtype=dtype, mode="r")
+        self._single_memmap = _open_memmap_file(path, dtype)
         total_tokens = len(self._single_memmap)
         self._length = (
             ((total_tokens - self.chunk_size) // self.memmap_stride) + 1
