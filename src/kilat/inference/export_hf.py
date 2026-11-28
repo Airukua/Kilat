@@ -420,14 +420,18 @@ def load_config_from_checkpoint(checkpoint_dir: Path) -> KilatConfig:
 
 
 def _clean_state_dict(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
-    """Clean state dict by handling DDP prefixes and tied weights."""
+    """Clean state dict by stripping DDP/torch.compile wrappers and restoring tied weights."""
     cleaned = {}
 
     for key, value in state_dict.items():
-        if key.startswith("module."):
-            new_key = key[7:]
-        else:
-            new_key = key
+        new_key = key
+        while new_key.startswith(("module.", "_orig_mod.")):
+            if new_key.startswith("module."):
+                new_key = new_key[len("module.") :]
+            if new_key.startswith("_orig_mod."):
+                new_key = new_key[len("_orig_mod.") :]
+        if "._orig_mod." in new_key:
+            new_key = new_key.replace("._orig_mod.", ".")
         cleaned[new_key] = value
 
     if "lm_head.weight" not in cleaned and "wte.weight" in cleaned:

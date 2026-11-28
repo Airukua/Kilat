@@ -565,7 +565,9 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
         model = cls(config)
 
         # ===== STEP 6: Load state_dict from disk =====
-        state_dict = cls._load_state_dict_from_path(pretrained_path)
+        state_dict = cls._normalize_state_dict_keys(
+            cls._load_state_dict_from_path(pretrained_path)
+        )
 
         # ===== STEP 7: Load with strict=False =====
         missing, unexpected = model.load_state_dict(state_dict, strict=False)

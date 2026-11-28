@@ -230,7 +230,7 @@ def verify_checkpoint_manifest(checkpoint_dir: str | Path) -> None:
 
 
 def _strip_model_prefixes(state_dict: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-    """Strip DDP ``module.`` and ``torch.compile`` ``_orig_mod.`` prefixes from state_dict keys."""
+    """Strip DDP ``module.`` and top-level or per-block ``torch.compile`` ``_orig_mod.`` wrappers."""
     cleaned: dict[str, torch.Tensor] = {}
     for key, val in state_dict.items():
         k = key
@@ -239,6 +239,8 @@ def _strip_model_prefixes(state_dict: dict[str, torch.Tensor]) -> dict[str, torc
                 k = k[len("module.") :]
             if k.startswith("_orig_mod."):
                 k = k[len("_orig_mod.") :]
+        if "._orig_mod." in k:
+            k = k.replace("._orig_mod.", ".")
         cleaned[k] = val
     return cleaned
 
@@ -689,6 +691,20 @@ def load_checkpoint(
             and hasattr(model_to_load, "lm_head")
         ):
             state_dict["lm_head.weight"] = state_dict["wte.weight"]
+        # If layers[i] are per-block torch.compile wrappers, map canonical keys onto them
+        layers = getattr(model_to_load, "layers", None)
+        if layers is not None and any(hasattr(layer, "_orig_mod") for layer in layers):
+            remapped: dict[str, torch.Tensor] = {}
+            for k, v in state_dict.items():
+                if k.startswith("layers."):
+                    parts = k.split(".", 2)
+                    if len(parts) == 3 and parts[1].isdigit():
+                        idx = int(parts[1])
+                        if idx < len(layers) and hasattr(layers[idx], "_orig_mod"):
+                            remapped[f"layers.{idx}._orig_mod.{parts[2]}"] = v
+                            continue
+                remapped[k] = v
+            state_dict = remapped
         model_to_load.load_state_dict(state_dict, strict=True)
         if hasattr(model_to_load, "_tie_weights"):
             model_to_load._tie_weights()

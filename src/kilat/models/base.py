@@ -485,6 +485,10 @@ class BasePreTrainedModel(nn.Module):
         if state_dict is None:
             state_dict = self.state_dict()
 
+        # Strip DDP ("module.") and torch.compile ("_orig_mod." / "._orig_mod.") wrappers
+        # so per-block compiled models always serialize canonical uncompiled parameter names.
+        state_dict = self._normalize_state_dict_keys(state_dict)
+
         # Remove redundant tied weights before saving to save space
         state_dict = self._remove_tied_weights(state_dict)
 
@@ -643,7 +647,9 @@ class BasePreTrainedModel(nn.Module):
         # Load state dict from disk (always load to CPU first for safety)
         # Why CPU first? Prevents OOM errors when multiple models are loaded
         # and allows explicit device placement after loading
-        state_dict = cls._load_state_dict(pretrained_path, map_location="cpu")
+        state_dict = cls._normalize_state_dict_keys(
+            cls._load_state_dict(pretrained_path, map_location="cpu")
+        )
 
         # Remove ignored keys before loading
         if ignore_keys:
@@ -749,6 +755,22 @@ class BasePreTrainedModel(nn.Module):
 
         logger.info(f"Model loaded from '{pretrained_path}'")
         return model
+
+    @staticmethod
+    def _normalize_state_dict_keys(state_dict: Dict[str, torch.Tensor]) -> Dict[str, torch.Tensor]:
+        """Strip DDP ``module.`` and top-level or per-block ``_orig_mod.`` compile wrappers."""
+        cleaned: Dict[str, torch.Tensor] = {}
+        for key, val in state_dict.items():
+            k = key
+            while k.startswith(("module.", "_orig_mod.")):
+                if k.startswith("module."):
+                    k = k[len("module.") :]
+                if k.startswith("_orig_mod."):
+                    k = k[len("_orig_mod.") :]
+            if "._orig_mod." in k:
+                k = k.replace("._orig_mod.", ".")
+            cleaned[k] = val
+        return cleaned
 
     @classmethod
     def _load_state_dict(

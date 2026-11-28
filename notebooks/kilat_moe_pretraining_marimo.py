@@ -293,7 +293,7 @@ def _(
             output_dir=_auto_hf_dir,
             use_safetensors=True,
             device="cpu",
-            strict=False,
+            strict=True,
             skip_validation=False,
             skip_tokenizer=False,
         )
@@ -329,7 +329,7 @@ def _(Path, export_hf_btn, mo, output_dir_input):
         output_dir=hf_export_dir,
         use_safetensors=True,
         device="cpu",
-        strict=False,
+        strict=True,
         skip_validation=False,
         skip_tokenizer=False,
     )

@@ -31,16 +31,19 @@ def test_clean_state_dict_ddp_and_tying():
             weight_tensor = torch.randn(10, 16)
             raw_state_dict = {
                 "module.wte.weight": weight_tensor,
-                "module.layer.0.weight": torch.randn(16, 16),
+                "module.layers.0._orig_mod.rms1.weight": torch.randn(16),
+                "_orig_mod.layer.0.weight": torch.randn(16, 16),
             }
 
             with When("_clean_state_dict is executed"):
                 cleaned = _clean_state_dict(raw_state_dict)
 
-                with Then("the 'module.' prefix is stripped from keys"):
+                with Then("the 'module.' and '_orig_mod.' wrappers are stripped from keys"):
                     assert "wte.weight" in cleaned
+                    assert "layers.0.rms1.weight" in cleaned
                     assert "layer.0.weight" in cleaned
                     assert "module.wte.weight" not in cleaned
+                    assert "module.layers.0._orig_mod.rms1.weight" not in cleaned
 
                 with And("lm_head.weight is automatically populated via weight tying"):
                     assert "lm_head.weight" in cleaned
