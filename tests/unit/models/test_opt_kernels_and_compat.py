@@ -444,7 +444,7 @@ def test_routed_3d_moe_legacy_state_dict_migration_and_batched_decode():
                     assert (y_bmm - y_dec_ref).abs().max().item() < 1e-5
 
         with Given("TrainingConfig with eval_max_batches=150"):
-            tcfg = TrainingConfig(training_mode="steps", max_steps=10, eval_max_batches=150)
+            tcfg = TrainingConfig(training_mode="steps", max_steps=10, precision="fp32", eval_max_batches=150)
             targs = tcfg.to_training_arguments()
             restored = TrainingArguments.from_dict(targs.to_dict())
             assert restored.eval_max_batches == 150
