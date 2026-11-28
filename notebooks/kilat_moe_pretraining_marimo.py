@@ -83,7 +83,7 @@ def _(mo):
     for _block in _inspect_model.layers:
         _moe = _block.mlp.layer
         if hasattr(_moe, "routed_experts"):
-            _per_exp = sum(_p.numel() for _p in _moe.routed_experts[0].parameters())
+            _per_exp = sum(_p.numel() for _p in _moe.routed_experts.parameters()) // max(1, _moe.total_routed_experts)
             _inactive += (_moe.total_routed_experts - _moe.effective_active_experts) * _per_exp
     _active = _total - _inactive
     del _inspect_model

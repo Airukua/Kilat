@@ -63,10 +63,6 @@ def fused_recall_attention(
     pad = q.shape[-1] - head_dim
     # Flash/memory-efficient kernels require V to share the Q/K head dim; zero-padding is exact.
     v_in = F.pad(v, (0, pad)) if pad > 0 else v
-    # SDPA divides by sqrt(E); fold any remaining factor (e.g. YaRN) into Q.
-    correction = math.sqrt(q.shape[-1]) / scale
-    if abs(correction - 1.0) > 1e-12:
-        q = q * correction
 
     n_query = q.shape[2]
     attn_mask: Optional[torch.Tensor] = None
@@ -79,7 +75,13 @@ def fused_recall_attention(
                 diagonal=past_seq_len
             )
     out = F.scaled_dot_product_attention(
-        q, k, v_in, attn_mask=attn_mask, dropout_p=dropout_p, is_causal=is_causal
+        q,
+        k,
+        v_in,
+        attn_mask=attn_mask,
+        dropout_p=dropout_p,
+        is_causal=is_causal,
+        scale=1.0 / float(scale),
     )
     return out[..., :head_dim]
 

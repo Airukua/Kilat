@@ -603,10 +603,184 @@ class TritonFlashMLAFunction(torch.autograd.Function):
         return dq_sem, dq_rope.to(ctx.q_rope_dtype), dk_sem, dk_rope, dv, None
 
 
-_compiler_disable = getattr(getattr(torch, "compiler", None), "disable", lambda fn: fn)
+_HAS_CUSTOM_OP = hasattr(torch, "library") and hasattr(torch.library, "custom_op")
 
 
-@_compiler_disable
+def _flash_mla_fwd_impl(
+    q_sem: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_sem: torch.Tensor,
+    k_rope: torch.Tensor,
+    v: torch.Tensor,
+    scale: float,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    B, H, N, Dh = q_sem.shape
+    Rd = q_rope.shape[-1]
+    dtype = q_sem.dtype
+    q_rope_c = q_rope if q_rope.dtype == dtype else q_rope.to(dtype)
+    k_rope_4d = k_rope.unsqueeze(1) if k_rope.ndim == 3 else k_rope
+    k_rope_c = k_rope_4d if k_rope_4d.dtype == dtype else k_rope_4d.to(dtype)
+
+    skrh = 0 if k_rope_c.shape[1] == 1 else k_rope_c.stride(1)
+    inv_scale = 1.0 / float(scale)
+
+    out = torch.empty((B, H, N, Dh), device=q_sem.device, dtype=dtype)
+    lse = torch.empty((B * H, N), device=q_sem.device, dtype=torch.float32)
+
+    block_m, block_n = 64, 64
+    grid = (triton.cdiv(N, block_m), B * H)
+    _flash_mla_fwd_kernel[grid](
+        q_sem, q_rope_c, k_sem, k_rope_c, v, out, lse,
+        q_sem.stride(0), q_sem.stride(1), q_sem.stride(2), q_sem.stride(3),
+        q_rope_c.stride(0), q_rope_c.stride(1), q_rope_c.stride(2), q_rope_c.stride(3),
+        k_sem.stride(0), k_sem.stride(1), k_sem.stride(2), k_sem.stride(3),
+        k_rope_c.stride(0), skrh, k_rope_c.stride(2), k_rope_c.stride(3),
+        v.stride(0), v.stride(1), v.stride(2), v.stride(3),
+        out.stride(0), out.stride(1), out.stride(2), out.stride(3),
+        H, N, inv_scale,
+        DH=Dh, RD=Rd, BLOCK_M=block_m, BLOCK_N=block_n,
+    )
+    return out, lse
+
+
+def _flash_mla_bwd_impl(
+    do: torch.Tensor,
+    q_sem: torch.Tensor,
+    q_rope: torch.Tensor,
+    k_sem: torch.Tensor,
+    k_rope: torch.Tensor,
+    v: torch.Tensor,
+    out: torch.Tensor,
+    lse: torch.Tensor,
+    scale: float,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    B, H, N, Dh = q_sem.shape
+    Rd = q_rope.shape[-1]
+    dtype = q_sem.dtype
+    inv_scale = 1.0 / float(scale)
+    q_rope_c = q_rope if q_rope.dtype == dtype else q_rope.to(dtype)
+    k_rope_4d = k_rope.unsqueeze(1) if k_rope.ndim == 3 else k_rope
+    k_rope_c = k_rope_4d if k_rope_4d.dtype == dtype else k_rope_4d.to(dtype)
+    k_rope_shared = k_rope_c.shape[1] == 1 and H > 1
+    do_c = do.to(dtype).contiguous()
+    skrh = 0 if k_rope_c.shape[1] == 1 else k_rope_c.stride(1)
+
+    delta = (out.float() * do_c.float()).sum(dim=-1).reshape(B * H, N).contiguous()
+    dq_sem = torch.empty((B, H, N, Dh), device=q_sem.device, dtype=dtype)
+    dq_rope = torch.empty((B, H, N, Rd), device=q_sem.device, dtype=dtype)
+    dk_sem = torch.empty((B, H, N, Dh), device=k_sem.device, dtype=k_sem.dtype)
+    dk_rope_h = torch.empty((B, H, N, Rd), device=k_rope_c.device, dtype=torch.float32)
+    dv = torch.empty((B, H, N, Dh), device=v.device, dtype=v.dtype)
+
+    block_m, block_n = 32, 32
+    _flash_mla_bwd_dkdv_kernel[(triton.cdiv(N, block_n), B * H)](
+        q_sem, q_rope_c, k_sem, k_rope_c, v, do_c, lse, delta, dk_sem, dk_rope_h, dv,
+        q_sem.stride(0), q_sem.stride(1), q_sem.stride(2), q_sem.stride(3),
+        q_rope_c.stride(0), q_rope_c.stride(1), q_rope_c.stride(2), q_rope_c.stride(3),
+        k_sem.stride(0), k_sem.stride(1), k_sem.stride(2), k_sem.stride(3),
+        k_rope_c.stride(0), skrh, k_rope_c.stride(2), k_rope_c.stride(3),
+        v.stride(0), v.stride(1), v.stride(2), v.stride(3),
+        do_c.stride(0), do_c.stride(1), do_c.stride(2), do_c.stride(3),
+        dk_rope_h.stride(0), dk_rope_h.stride(1), dk_rope_h.stride(2), dk_rope_h.stride(3),
+        H, N, inv_scale,
+        DH=Dh, RD=Rd, BLOCK_M=block_m, BLOCK_N=block_n,
+    )
+    _flash_mla_bwd_dq_kernel[(triton.cdiv(N, block_m), B * H)](
+        q_sem, q_rope_c, k_sem, k_rope_c, v, do_c, lse, delta, dq_sem, dq_rope,
+        q_sem.stride(0), q_sem.stride(1), q_sem.stride(2), q_sem.stride(3),
+        q_rope_c.stride(0), q_rope_c.stride(1), q_rope_c.stride(2), q_rope_c.stride(3),
+        k_sem.stride(0), k_sem.stride(1), k_sem.stride(2), k_sem.stride(3),
+        k_rope_c.stride(0), skrh, k_rope_c.stride(2), k_rope_c.stride(3),
+        v.stride(0), v.stride(1), v.stride(2), v.stride(3),
+        do_c.stride(0), do_c.stride(1), do_c.stride(2), do_c.stride(3),
+        H, N, inv_scale,
+        DH=Dh, RD=Rd, BLOCK_M=block_m, BLOCK_N=block_n,
+    )
+
+    if k_rope.ndim == 3:
+        dk_rope = dk_rope_h.sum(dim=1).to(k_rope.dtype)
+    elif k_rope_shared:
+        dk_rope = dk_rope_h.sum(dim=1, keepdim=True).to(k_rope.dtype)
+    else:
+        dk_rope = dk_rope_h.to(k_rope.dtype)
+    return dq_sem, dq_rope.to(q_rope.dtype), dk_sem, dk_rope, dv
+
+
+if _HAS_CUSTOM_OP:
+
+    @torch.library.custom_op("kilat::flash_mla_fwd", mutates_args=())
+    def _flash_mla_fwd_op(
+        q_sem: torch.Tensor,
+        q_rope: torch.Tensor,
+        k_sem: torch.Tensor,
+        k_rope: torch.Tensor,
+        v: torch.Tensor,
+        scale: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return _flash_mla_fwd_impl(q_sem, q_rope, k_sem, k_rope, v, scale)
+
+    @_flash_mla_fwd_op.register_fake
+    def _flash_mla_fwd_fake(
+        q_sem: torch.Tensor,
+        q_rope: torch.Tensor,
+        k_sem: torch.Tensor,
+        k_rope: torch.Tensor,
+        v: torch.Tensor,
+        scale: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        B, H, N, _ = q_sem.shape
+        return torch.empty_like(q_sem), q_sem.new_empty((B * H, N), dtype=torch.float32)
+
+    @torch.library.custom_op("kilat::flash_mla_bwd", mutates_args=())
+    def _flash_mla_bwd_op(
+        do: torch.Tensor,
+        q_sem: torch.Tensor,
+        q_rope: torch.Tensor,
+        k_sem: torch.Tensor,
+        k_rope: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+        lse: torch.Tensor,
+        scale: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _flash_mla_bwd_impl(do, q_sem, q_rope, k_sem, k_rope, v, out, lse, scale)
+
+    @_flash_mla_bwd_op.register_fake
+    def _flash_mla_bwd_fake(
+        do: torch.Tensor,
+        q_sem: torch.Tensor,
+        q_rope: torch.Tensor,
+        k_sem: torch.Tensor,
+        k_rope: torch.Tensor,
+        v: torch.Tensor,
+        out: torch.Tensor,
+        lse: torch.Tensor,
+        scale: float,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty_like(q_sem),
+            torch.empty_like(q_rope),
+            torch.empty_like(k_sem),
+            torch.empty_like(k_rope),
+            torch.empty_like(v),
+        )
+
+    def _flash_mla_setup_context(ctx, inputs, output):
+        q_sem, q_rope, k_sem, k_rope, v, scale = inputs
+        out, lse = output
+        ctx.save_for_backward(q_sem, q_rope, k_sem, k_rope, v, out, lse)
+        ctx.scale = float(scale)
+
+    def _flash_mla_autograd_bwd(ctx, grad_out, _grad_lse):
+        q_sem, q_rope, k_sem, k_rope, v, out, lse = ctx.saved_tensors
+        dq_sem, dq_rope, dk_sem, dk_rope, dv = _flash_mla_bwd_op(
+            grad_out, q_sem, q_rope, k_sem, k_rope, v, out, lse, ctx.scale
+        )
+        return dq_sem, dq_rope, dk_sem, dk_rope, dv, None
+
+    _flash_mla_fwd_op.register_autograd(_flash_mla_autograd_bwd, setup_context=_flash_mla_setup_context)
+
+
 def triton_flash_mla(
     q_sem: torch.Tensor,
     k_sem: torch.Tensor,
@@ -615,6 +789,9 @@ def triton_flash_mla(
     k_rope: torch.Tensor,
     scale: float,
 ) -> torch.Tensor:
-    """Execute fused Triton FlashMLA for decoupled-RoPE causal attention."""
-    out: torch.Tensor = TritonFlashMLAFunction.apply(q_sem, q_rope, k_sem, k_rope, v, scale)
-    return out
+    """Execute fused Triton FlashMLA for decoupled-RoPE causal attention (0-graph-break custom_op)."""
+    if _HAS_CUSTOM_OP:
+        out, _ = _flash_mla_fwd_op(q_sem, q_rope, k_sem, k_rope, v, float(scale))
+        return out
+    out_legacy: torch.Tensor = TritonFlashMLAFunction.apply(q_sem, q_rope, k_sem, k_rope, v, scale)
+    return out_legacy

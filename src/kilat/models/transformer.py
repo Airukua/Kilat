@@ -11,7 +11,9 @@ import torch.nn.functional as F
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from .blocks import Block, RMSNorm
+from .ffn import RoutedSwiGLUExperts
 from .kernels.chunked_ce import chunked_linear_cross_entropy
+from .norm import resolve_amp_dtype
 from .rope import RoPECache
 from kilat.configs.model_config import KilatConfig
 from kilat.configs.main_config import MainConfig
@@ -113,6 +115,9 @@ class KilatPreTrainedModel(BasePreTrainedModel):
             torch.nn.init.normal_(module.weight, mean=0.0, std=std)
             if module.bias is not None:
                 torch.nn.init.zeros_(module.bias)
+        elif isinstance(module, RoutedSwiGLUExperts):
+            torch.nn.init.normal_(module.gate_up_proj, mean=0.0, std=std)
+            torch.nn.init.normal_(module.down_proj, mean=0.0, std=std)
         elif isinstance(module, nn.Embedding):
             torch.nn.init.normal_(module.weight, mean=0.0, std=std)
 
@@ -120,8 +125,8 @@ class KilatPreTrainedModel(BasePreTrainedModel):
         """
         GPT-2 / DeepSeek residual projection scaling:
             sigma_res = initializer_range / sqrt(2 * n_layer)
-        Applied to residual-branch output projections (`attn.c_proj` and FFN `.down`)
-        so residual stream variance remains O(1) across depth L.
+        Applied to residual-branch output projections (`attn.c_proj`, FFN `.down`,
+        and 3D `RoutedSwiGLUExperts.down_proj`) so residual stream variance remains O(1).
         """
         init_range = getattr(self.config, "initializer_range", 0.02)
         if init_range is None:
@@ -130,7 +135,9 @@ class KilatPreTrainedModel(BasePreTrainedModel):
         base_std = float(init_range)
         res_std = base_std / (float(2 * n_layer) ** 0.5)
         for name, module in self.named_modules():
-            if isinstance(module, nn.Linear) and (
+            if isinstance(module, RoutedSwiGLUExperts):
+                torch.nn.init.normal_(module.down_proj, mean=0.0, std=res_std)
+            elif isinstance(module, nn.Linear) and (
                 name.endswith("attn.c_proj")
                 or name.endswith("attn.o_proj_recall")
                 or name.endswith("attn.o_proj_global")
@@ -155,6 +162,10 @@ class KilatPreTrainedModel(BasePreTrainedModel):
         n_layer = max(1, int(getattr(self.config, "n_layer", 1)))
         depth = float(2 * n_layer) ** 0.5
         for name, module in self.named_modules():
+            if isinstance(module, RoutedSwiGLUExperts):
+                torch.nn.init.normal_(module.gate_up_proj, mean=0.0, std=module.dim ** -0.5)
+                torch.nn.init.normal_(module.down_proj, mean=0.0, std=(module.hidden_dim ** -0.5) / depth)
+                continue
             if not isinstance(module, nn.Linear) or module is self.lm_head:
                 continue
             std = module.in_features ** -0.5
@@ -687,8 +698,12 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
 
         validate_tensor_rank(input_ids, 2, "input_ids")
 
-        # Embed and apply dropout
+        # Embed and apply dropout. Under BF16 autocast, keep the residual stream in BF16
+        # (same 8-bit exponent as FP32, zero overflow risk, cuts residual HBM bandwidth 2x).
+        # Under FP16 autocast (e.g. T4), keep FP32 residual stream and let RMSNorm cast down.
         x = self.drop(self.wte(input_ids))
+        if resolve_amp_dtype(x) == torch.bfloat16 and x.dtype != torch.bfloat16:
+            x = x.to(torch.bfloat16)
 
         # Prepare per‑layer cache list
         if past_key_values is None or not isinstance(past_key_values, (tuple, list)):
@@ -713,7 +728,7 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
                 )
 
         # Pass through transformer blocks
-        total_aux_loss = torch.tensor(0.0, device=x.device, dtype=x.dtype)
+        total_aux_loss = torch.zeros((), device=x.device, dtype=x.dtype)
         has_moe = False
         present_key_values = []
 

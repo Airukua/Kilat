@@ -369,3 +369,82 @@ def test_cuda_triton_chunked_decay_flash_mla_and_swiglu_parity():
             with Then("DeepSeekMoE runs routed dispatch in BF16 and produces finite gradients"):
                 assert y_m.dtype == torch.bfloat16
                 assert x_m.grad is not None and torch.isfinite(x_m.grad).all()
+
+        with Given("CUDA FP16 GradScaler (scale=65536.0 > FP16 max) on chunked_linear_cross_entropy and eval no_grad path"):
+            torch.manual_seed(777)
+            h_fp16 = torch.randn(2, 17, 64, device=dev, dtype=torch.float32, requires_grad=True)
+            w_fp16 = (torch.randn(137, 64, device=dev, dtype=torch.float32) * 0.05).detach().requires_grad_(True)
+            y_fp16 = torch.randint(0, 137, (2, 17), device=dev, dtype=torch.long)
+            with torch.autocast("cuda", dtype=torch.float16):
+                loss_16, ce_16, _, _, _ = chunked_linear_cross_entropy(h_fp16, w_fp16, y_fp16, chunk_size=16)
+            (loss_16 * 65536.0).backward()
+            with Then("FP16 GradScaler backward produces strictly finite non-NaN gradients"):
+                assert torch.isfinite(loss_16)
+                assert h_fp16.grad is not None and torch.isfinite(h_fp16.grad).all()
+                assert w_fp16.grad is not None and torch.isfinite(w_fp16.grad).all()
+
+            with torch.no_grad(), torch.autocast("cuda", dtype=torch.bfloat16):
+                loss_ev, ce_ev, _, _, valid_ev = chunked_linear_cross_entropy(h_fp16, w_fp16, y_fp16, chunk_size=16)
+            assert torch.isfinite(loss_ev) and abs(ce_ev.item() - ce_16.item()) < 5e-2
+            assert int(valid_ev.item()) == 32
+
+
+def test_routed_3d_moe_legacy_state_dict_migration_and_batched_decode():
+    with Scenario("Unit: 3D RoutedSwiGLUExperts Migrates Legacy ModuleList state_dict (strict=True) & Matches Reference"):
+        with Given("a DeepSeekMoE layer with 4 routed experts + 1 shared expert"):
+            torch.manual_seed(31)
+            moe = DeepSeekMoE(
+                dim=32,
+                num_routed_experts=4,
+                num_shared_experts=1,
+                active_experts=2,
+                ff_mult=2.0,
+                router_balance_mode="bias_free",
+            )
+            # Construct a legacy ModuleList state_dict from the 3D weights
+            legacy_sd = {}
+            for k, v in moe.state_dict().items():
+                if k == "routed_experts.gate_up_proj":
+                    for i in range(4):
+                        g, u = v[i].chunk(2, dim=0)
+                        legacy_sd[f"routed_experts.{i}.gate.weight"] = g.clone()
+                        legacy_sd[f"routed_experts.{i}.up.weight"] = u.clone()
+                elif k == "routed_experts.down_proj":
+                    for i in range(4):
+                        legacy_sd[f"routed_experts.{i}.down.weight"] = v[i].clone()
+                else:
+                    legacy_sd[k] = v.clone()
+
+            moe_loaded = DeepSeekMoE(
+                dim=32,
+                num_routed_experts=4,
+                num_shared_experts=1,
+                active_experts=2,
+                ff_mult=2.0,
+                router_balance_mode="bias_free",
+            )
+            with When("loading legacy ModuleList state_dict with strict=True and comparing against naive reference"):
+                missing, unexpected = moe_loaded.load_state_dict(legacy_sd, strict=True)
+                x = torch.randn(2, 8, 32)
+                y_orig, _ = moe(x)
+                y_loaded, _ = moe_loaded(x)
+                y_ref, _ = moe_loaded._naive_reference_forward(x)
+
+                # Also verify batched_mm decode path
+                moe_loaded.eval()
+                moe_loaded.experts_implementation = "batched_mm"
+                x_dec = torch.randn(2, 1, 32)
+                y_bmm, _ = moe_loaded(x_dec)
+                y_dec_ref, _ = moe_loaded._naive_reference_forward(x_dec)
+
+                with Then("strict=True succeeds with zero missing/unexpected keys and exact numerical parity"):
+                    assert not missing and not unexpected
+                    assert (y_orig - y_loaded).abs().max().item() < 1e-6
+                    assert (y_loaded - y_ref).abs().max().item() < 1e-5
+                    assert (y_bmm - y_dec_ref).abs().max().item() < 1e-5
+
+        with Given("TrainingConfig with eval_max_batches=150"):
+            tcfg = TrainingConfig(training_mode="steps", max_steps=10, eval_max_batches=150)
+            targs = tcfg.to_training_arguments()
+            restored = TrainingArguments.from_dict(targs.to_dict())
+            assert restored.eval_max_batches == 150

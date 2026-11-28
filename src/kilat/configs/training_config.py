@@ -101,6 +101,7 @@ class TrainingConfig:
         # ---- Logging & evaluation ----
         logging_steps: int = kwargs.pop("logging_steps", 100)
         eval_steps: int = kwargs.pop("eval_steps", 500)
+        eval_max_batches: Optional[int] = kwargs.pop("eval_max_batches", None)
         save_steps: int = kwargs.pop("save_steps", 500)
         save_total_limit: Optional[int] = kwargs.pop("save_total_limit", 3)
 
@@ -289,6 +290,7 @@ class TrainingConfig:
         self.run_name = run_name
         
         # Optimization & compilation
+        self.eval_max_batches: Optional[int] = None if eval_max_batches is None else int(eval_max_batches)
         self.torch_compile: bool = bool(torch_compile)
         self.use_chunked_loss: Union[bool, Literal["auto"]] = use_chunked_loss
         self.tf32: Optional[bool] = None if tf32 is None else bool(tf32)
@@ -334,6 +336,7 @@ class TrainingConfig:
             "scheduler_kwargs": self.scheduler_kwargs,
             "logging_steps": self.logging_steps,
             "eval_steps": self.eval_steps,
+            "eval_max_batches": self.eval_max_batches,
             "save_steps": self.save_steps,
             "save_total_limit": self.save_total_limit,
             "early_stopping_patience": self.early_stopping_patience,

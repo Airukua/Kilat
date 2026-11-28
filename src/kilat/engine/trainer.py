@@ -326,9 +326,16 @@ class KilatTrainer:
             epsilon=args.epsilon,
         )
 
-        # Optional JIT compilation via torch.compile (Triton backend)
+        # Optional JIT compilation via regional per-Block torch.compile (TorchTitan pattern):
+        # isolates RoPECache and ChunkedCE cleanly and compiles only 2 unique graphs for Macro-Synergy.
         if getattr(args, "torch_compile", False) and hasattr(torch, "compile"):
-            self.model = torch.compile(self.model)
+            raw_for_compile = self._unwrap_model()
+            layers = getattr(raw_for_compile, "layers", None)
+            if isinstance(layers, nn.ModuleList) and len(layers) > 0:
+                for idx in range(len(layers)):
+                    layers[idx] = torch.compile(layers[idx])
+            else:
+                self.model = torch.compile(self.model)
 
         # Scheduler is created later in train() after total steps are known
         self.scheduler: Any = None
@@ -350,6 +357,9 @@ class KilatTrainer:
         self._last_step_tokens: int = 0
         self._epoch_iter_rng_state: Optional[dict[str, Any]] = None
         self._batches_in_current_cycle: int = 0
+        self._moe_modules: list[nn.Module] = [
+            mod for mod in self._unwrap_model().modules() if hasattr(mod, "update_expert_bias")
+        ]
 
         # ─── Callback setup ──────────────────────────────────────────────
         # Order matters: integrations first (so logging captures the start),
@@ -828,8 +838,8 @@ class KilatTrainer:
         return raw
 
     def _should_use_chunked_loss(self) -> bool:
-        """Return True when KilatTransformer should use zero-logits Chunked Linear CE."""
-        if self.compute_loss_fn is not None or not self.model.training:
+        """Return True when KilatTransformer should use zero-logits Chunked Linear CE (train & eval)."""
+        if self.compute_loss_fn is not None:
             return False
         mode = getattr(self.args, "use_chunked_loss", "auto")
         if mode is False:
@@ -952,10 +962,8 @@ class KilatTrainer:
         if optimizer_was_run:
             self.scheduler.step()
             self._skipped_steps_consecutive = 0
-            raw_model = self._unwrap_model()
-            for mod in raw_model.modules():
-                if hasattr(mod, "update_expert_bias"):
-                    mod.update_expert_bias()
+            for mod in self._moe_modules:
+                mod.update_expert_bias()
         else:
             self._skipped_steps_total += 1
             self._skipped_steps_consecutive += 1
@@ -1048,17 +1056,23 @@ class KilatTrainer:
         """
         Default evaluation loop computing exact token-weighted pure cross-entropy NLL
         so perplexity exp(eval_loss) is never polluted by MoE auxiliary losses or
-        skewed by shorter/padded trailing batches.
+        skewed by shorter/padded trailing batches. Accumulates scalar tensors on device
+        with a single host transfer at the end of evaluation (zero per-batch syncs).
         """
-        total_loss = 0.0
         num_batches = 0
-        total_nll_sum = 0.0
-        total_valid_tokens = 0
-        total_aux_sum = 0.0
         used_token_weighted = False
+        max_batches: Optional[int] = getattr(self.args, "eval_max_batches", None)
+        total_loss_t = torch.zeros((), dtype=torch.float64, device=self.device)
+        total_nll_t = torch.zeros((), dtype=torch.float64, device=self.device)
+        total_valid_t = torch.zeros((), dtype=torch.float64, device=self.device)
+        total_aux_t = torch.zeros((), dtype=torch.float64, device=self.device)
+
+        dl_len = len(self.eval_dataloader) if hasattr(self.eval_dataloader, "__len__") else None
+        bar_total = min(dl_len, max_batches) if (dl_len is not None and max_batches is not None) else dl_len
 
         eval_bar = tqdm(
             self.eval_dataloader,
+            total=bar_total,
             desc="Evaluating",
             unit="batch",
             leave=False,
@@ -1072,6 +1086,8 @@ class KilatTrainer:
         try:
             with torch.no_grad():
                 for batch in eval_bar:
+                    if max_batches is not None and num_batches >= max_batches:
+                        break
                     batch = self._batch_to_device(batch)
                     with self._autocast():
                         loss = self._compute_loss(batch)
@@ -1082,38 +1098,44 @@ class KilatTrainer:
                     )
                     if isinstance(breakdown, dict) and "nll_sum" in breakdown and "valid_tokens" in breakdown:
                         used_token_weighted = True
-                        total_nll_sum += float(breakdown["nll_sum"].item())
-                        total_valid_tokens += int(breakdown["valid_tokens"].item())
-                        total_aux_sum += float(breakdown.get("aux_loss", torch.tensor(0.0)).item())
-                    total_loss += loss.item()
+                        total_nll_t.add_(breakdown["nll_sum"].detach().to(torch.float64))
+                        total_valid_t.add_(breakdown["valid_tokens"].detach().to(torch.float64))
+                        aux_val = breakdown.get("aux_loss")
+                        if isinstance(aux_val, torch.Tensor):
+                            total_aux_t.add_(aux_val.detach().to(torch.float64))
+                    total_loss_t.add_(loss.detach().to(torch.float64))
                     num_batches += 1
         finally:
             restore_rng_state(saved_eval_rng)
 
         if used_token_weighted:
+            stats = torch.stack(
+                [
+                    total_nll_t,
+                    total_valid_t,
+                    total_aux_t,
+                    torch.tensor(float(num_batches), dtype=torch.float64, device=self.device),
+                ]
+            )
             if is_distributed_initialized():
-                stats = torch.tensor(
-                    [total_nll_sum, float(total_valid_tokens), total_aux_sum, float(num_batches)],
-                    dtype=torch.float64,
-                    device=self.device,
-                )
                 dist.all_reduce(stats, op=dist.ReduceOp.SUM)
-                total_nll_sum = float(stats[0].item())
-                total_valid_tokens = int(stats[1].item())
-                total_aux_sum = float(stats[2].item())
-                num_batches = int(stats[3].item())
-            eval_loss = total_nll_sum / float(max(1, total_valid_tokens))
+            total_nll_sum, total_valid_tokens, total_aux_sum, total_batches = stats.tolist()
+            eval_loss = float(total_nll_sum) / float(max(1.0, total_valid_tokens))
             base_metrics: dict[str, float] = {"eval_loss": eval_loss}
-            if total_aux_sum > 0.0 and num_batches > 0:
-                base_metrics["eval_aux_loss"] = total_aux_sum / float(num_batches)
+            if total_aux_sum > 0.0 and total_batches > 0.0:
+                base_metrics["eval_aux_loss"] = float(total_aux_sum) / float(total_batches)
             return format_metrics_with_ppl(base_metrics)
 
+        fallback_stats = torch.stack(
+            [
+                total_loss_t,
+                torch.tensor(float(num_batches), dtype=torch.float64, device=self.device),
+            ]
+        )
         if is_distributed_initialized():
-            fallback_stats = torch.tensor([total_loss, float(num_batches)], dtype=torch.float64, device=self.device)
             dist.all_reduce(fallback_stats, op=dist.ReduceOp.SUM)
-            total_loss = float(fallback_stats[0].item())
-            num_batches = int(fallback_stats[1].item())
-        eval_loss = total_loss / max(1, num_batches)
+        total_loss_val, total_batches_val = fallback_stats.tolist()
+        eval_loss = float(total_loss_val) / max(1.0, float(total_batches_val))
         return format_metrics_with_ppl({"eval_loss": eval_loss})
 
     def _handle_evaluation(self, metrics: dict[str, float]) -> None:

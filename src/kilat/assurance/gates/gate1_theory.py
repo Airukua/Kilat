@@ -32,9 +32,16 @@ def _estimate_active_parameters(model: nn.Module) -> tuple[int, int]:
     for mod in model.modules():
         routed = getattr(mod, "routed_experts", None)
         k_eff = getattr(mod, "effective_active_experts", None)
-        if isinstance(routed, nn.ModuleList) and len(routed) > 0 and isinstance(k_eff, int):
+        if not isinstance(k_eff, int) or routed is None:
+            continue
+        if isinstance(routed, nn.ModuleList) and len(routed) > 0:
             per_expert = sum(p.numel() for p in routed[0].parameters())
             inactive_count = max(0, len(routed) - k_eff)
+            inactive_routed += inactive_count * per_expert
+        elif hasattr(routed, "num_experts") and int(routed.num_experts) > 0:
+            n_exp = int(routed.num_experts)
+            per_expert = sum(p.numel() for p in routed.parameters()) // n_exp
+            inactive_count = max(0, n_exp - k_eff)
             inactive_routed += inactive_count * per_expert
 
     active_params = max(1, total_params - inactive_routed)

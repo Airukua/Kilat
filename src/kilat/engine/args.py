@@ -164,6 +164,7 @@ class TrainingArguments:
         # Logging & evaluation
         logging_steps: int = kwargs.pop("logging_steps", 100)
         eval_steps: int = kwargs.pop("eval_steps", 500)
+        eval_max_batches: Optional[int] = kwargs.pop("eval_max_batches", None)
         save_steps: int = kwargs.pop("save_steps", 500)
         save_total_limit: Optional[int] = kwargs.pop("save_total_limit", 3)
 
@@ -238,6 +239,7 @@ class TrainingArguments:
 
         self.logging_steps = logging_steps
         self.eval_steps = eval_steps
+        self.eval_max_batches: Optional[int] = None if eval_max_batches is None else int(eval_max_batches)
         self.save_steps = save_steps
         self.save_total_limit = save_total_limit
 
@@ -307,6 +309,7 @@ class TrainingArguments:
             "scheduler_kwargs": dict(self.scheduler_kwargs),
             "logging_steps": self.logging_steps,
             "eval_steps": self.eval_steps,
+            "eval_max_batches": self.eval_max_batches,
             "save_steps": self.save_steps,
             "save_total_limit": self.save_total_limit,
             "early_stopping_patience": self.early_stopping_patience,

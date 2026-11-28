@@ -262,8 +262,9 @@ class KilatAttention(nn.Module):
                 )
             else:
                 kv_full = self.kv_b_proj(kv_latent_combined)
-                KV_rec = kv_full.view(B, -1, 2, self.n_recall_heads, Dh).permute(2, 0, 3, 1, 4)
-                K_rec, V_rec = KV_rec[0], KV_rec[1]
+                K_rec, V_rec = kv_full.reshape(B, kv_len, 2, self.n_recall_heads, Dh).unbind(dim=2)
+                K_rec = K_rec.transpose(1, 2)
+                V_rec = V_rec.transpose(1, 2)
 
                 if not has_cache or past_seq_len == 0:
                     attn_mask = None
@@ -291,7 +292,7 @@ class KilatAttention(nn.Module):
         h_recall = self.o_proj_recall(out_recall) if (self.n_recall_heads > 0 and self.o_proj_recall is not None) else None
 
         if h_recall is not None and h_global is not None and self.synergy_gate is not None:
-            gate = torch.sigmoid(self.synergy_gate)
+            gate = torch.sigmoid(self.synergy_gate).to(h_recall.dtype)
             output = gate * h_recall + (1.0 - gate) * h_global
         elif h_recall is not None:
             output = h_recall
@@ -517,8 +518,9 @@ class KilatAttentionRoPE(KilatAttention):
                 ).transpose(1, 2).reshape(B, N, Hr * Dh)
             else:
                 kv_full = self.kv_b_proj(kv_latent_combined)
-                KV_rec = kv_full.view(B, kv_len, 2, Hr, Dh).permute(2, 0, 3, 1, 4)
-                K_sem, V_rec = KV_rec[0], KV_rec[1]
+                K_sem, V_rec = kv_full.reshape(B, kv_len, 2, Hr, Dh).unbind(dim=2)
+                K_sem = K_sem.transpose(1, 2)
+                V_rec = V_rec.transpose(1, 2)
                 # Pass shared 1-head K_rope (B, 1, kv_len, Rd) for zero-expand Triton FlashMLA
                 out_recall = fused_recall_attention(
                     Q_sem,
@@ -536,7 +538,7 @@ class KilatAttentionRoPE(KilatAttention):
         h_recall = self.o_proj_recall(out_recall) if (self.n_recall_heads > 0 and self.o_proj_recall is not None) else None
 
         if h_recall is not None and h_global is not None and self.synergy_gate is not None:
-            gate = torch.sigmoid(self.synergy_gate)
+            gate = torch.sigmoid(self.synergy_gate).to(h_recall.dtype)
             output = gate * h_recall + (1.0 - gate) * h_global
         elif h_recall is not None:
             output = h_recall

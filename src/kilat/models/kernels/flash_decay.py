@@ -953,22 +953,165 @@ class ChunkedFlashDecayBNHDFunction(torch.autograd.Function):
         return grad_lam.to(ctx.input_lam_dtype), grad_v_bhnd.transpose(1, 2).to(ctx.input_v_dtype)
 
 
-_compiler_disable = getattr(getattr(torch, "compiler", None), "disable", lambda fn: fn)
+_HAS_CUSTOM_OP = hasattr(torch, "library") and hasattr(torch.library, "custom_op")
 
 
-@_compiler_disable
+def _flash_decay_fwd_impl(
+    lam_scores: torch.Tensor,
+    V: torch.Tensor,
+    layout_bnhd: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    is_fp64 = V.dtype == torch.float64 or lam_scores.dtype == torch.float64
+    aux_dtype = torch.float64 if is_fp64 else torch.float32
+    H = V.shape[2] if layout_bnhd else V.shape[1]
+    N = V.shape[1] if layout_bnhd else V.shape[2]
+
+    if V.numel() == 0:
+        return (
+            V.clone(),
+            lam_scores.detach().to(aux_dtype).clone(),
+            V.new_empty((H, N), dtype=aux_dtype),
+            V.new_empty((H, N), dtype=aux_dtype),
+        )
+
+    use_triton = bool(V.is_cuda and HAS_TRITON and not is_fp64)
+    if use_triton:
+        out, lam_f32, z_mat, zp_mat, _ = _triton_chunked_fwd(lam_scores, V, layout_bnhd=layout_bnhd)
+        return out, lam_f32.clone(), z_mat, zp_mat
+
+    V_bhnd = V.transpose(1, 2) if layout_bnhd else V
+    y_up, z_mat, zp_mat = _pytorch_decay_fwd_with_aux(lam_scores, V_bhnd, aux_dtype)
+    out = y_up.transpose(1, 2).to(V.dtype).contiguous() if layout_bnhd else y_up.to(V.dtype).contiguous()
+    return out, lam_scores.detach().to(aux_dtype).clone(), z_mat, zp_mat
+
+
+def _flash_decay_bwd_impl(
+    grad_out: torch.Tensor,
+    y_saved: torch.Tensor,
+    lam_saved: torch.Tensor,
+    z_mat: torch.Tensor,
+    zp_mat: torch.Tensor,
+    layout_bnhd: bool,
+    lam_dtype: torch.dtype,
+    v_dtype: torch.dtype,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    if y_saved.numel() == 0:
+        return (
+            torch.zeros(lam_saved.shape, device=lam_saved.device, dtype=lam_dtype),
+            grad_out.to(v_dtype).clone(),
+        )
+
+    is_fp64 = v_dtype == torch.float64 or lam_dtype == torch.float64 or lam_saved.dtype == torch.float64
+    use_triton = bool(grad_out.is_cuda and HAS_TRITON and not is_fp64)
+    if use_triton:
+        D = y_saved.shape[-1]
+        block_d = min(128, triton.next_power_of_2(max(16, D)))
+        grad_lam, grad_v = _triton_chunked_bwd(
+            grad_out, y_saved, lam_saved, z_mat, zp_mat,
+            block_d=block_d, layout_bnhd=layout_bnhd, v_dtype=v_dtype,
+        )
+        return grad_lam.to(lam_dtype), grad_v
+
+    compute_dtype = torch.float64 if is_fp64 else torch.float32
+    y_bhnd = y_saved.transpose(1, 2).to(compute_dtype) if layout_bnhd else y_saved.to(compute_dtype)
+    g_bhnd = grad_out.transpose(1, 2) if layout_bnhd else grad_out
+    grad_lam, grad_v_bhnd = _pytorch_decay_bwd(g_bhnd, y_bhnd, lam_saved, z_mat, zp_mat, compute_dtype)
+    grad_v = grad_v_bhnd.transpose(1, 2).to(v_dtype) if layout_bnhd else grad_v_bhnd.to(v_dtype)
+    return grad_lam.to(lam_dtype), grad_v
+
+
+if _HAS_CUSTOM_OP:
+
+    @torch.library.custom_op("kilat::flash_decay_fwd", mutates_args=())
+    def _flash_decay_fwd_op(
+        lam_scores: torch.Tensor,
+        V: torch.Tensor,
+        layout_bnhd: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        return _flash_decay_fwd_impl(lam_scores, V, layout_bnhd)
+
+    @_flash_decay_fwd_op.register_fake
+    def _flash_decay_fwd_fake(
+        lam_scores: torch.Tensor,
+        V: torch.Tensor,
+        layout_bnhd: bool,
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        aux_dtype = torch.float64 if (V.dtype == torch.float64 or lam_scores.dtype == torch.float64) else torch.float32
+        H = V.shape[2] if layout_bnhd else V.shape[1]
+        N = V.shape[1] if layout_bnhd else V.shape[2]
+        return (
+            torch.empty_like(V),
+            torch.empty_like(lam_scores, dtype=aux_dtype),
+            V.new_empty((H, N), dtype=aux_dtype),
+            V.new_empty((H, N), dtype=aux_dtype),
+        )
+
+    @torch.library.custom_op("kilat::flash_decay_bwd", mutates_args=())
+    def _flash_decay_bwd_op(
+        grad_out: torch.Tensor,
+        y_saved: torch.Tensor,
+        lam_saved: torch.Tensor,
+        z_mat: torch.Tensor,
+        zp_mat: torch.Tensor,
+        layout_bnhd: bool,
+        lam_dtype: torch.dtype,
+        v_dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return _flash_decay_bwd_impl(
+            grad_out, y_saved, lam_saved, z_mat, zp_mat, layout_bnhd, lam_dtype, v_dtype
+        )
+
+    @_flash_decay_bwd_op.register_fake
+    def _flash_decay_bwd_fake(
+        grad_out: torch.Tensor,
+        y_saved: torch.Tensor,
+        lam_saved: torch.Tensor,
+        z_mat: torch.Tensor,
+        zp_mat: torch.Tensor,
+        layout_bnhd: bool,
+        lam_dtype: torch.dtype,
+        v_dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty_like(lam_saved, dtype=lam_dtype),
+            torch.empty_like(y_saved, dtype=v_dtype),
+        )
+
+    def _flash_decay_setup_context(ctx, inputs, output):
+        lam_scores, V, layout_bnhd = inputs
+        out, lam_saved, z_mat, zp_mat = output
+        ctx.layout_bnhd = bool(layout_bnhd)
+        ctx.lam_dtype = lam_scores.dtype
+        ctx.v_dtype = V.dtype
+        ctx.save_for_backward(out, lam_saved, z_mat, zp_mat)
+
+    def _flash_decay_autograd_bwd(ctx, grad_out, _g_lam, _g_z, _g_zp):
+        y_saved, lam_saved, z_mat, zp_mat = ctx.saved_tensors
+        grad_lam, grad_v = _flash_decay_bwd_op(
+            grad_out, y_saved, lam_saved, z_mat, zp_mat, ctx.layout_bnhd, ctx.lam_dtype, ctx.v_dtype
+        )
+        return grad_lam, grad_v, None
+
+    _flash_decay_fwd_op.register_autograd(_flash_decay_autograd_bwd, setup_context=_flash_decay_setup_context)
+
+
 def triton_global_decay(lam_scores: torch.Tensor, V: torch.Tensor) -> torch.Tensor:
     """
     Differentiable causal exponential decay operator over sequences in (B, H, N, D) layout.
     """
-    out: torch.Tensor = FlashDecayFunction.apply(lam_scores, V)
-    return out
+    if _HAS_CUSTOM_OP and not (V.dtype == torch.float64 or lam_scores.dtype == torch.float64):
+        out, _, _, _ = _flash_decay_fwd_op(lam_scores, V, False)
+        return out
+    out_legacy: torch.Tensor = FlashDecayFunction.apply(lam_scores, V)
+    return out_legacy
 
 
-@_compiler_disable
 def triton_global_decay_bnhd(lam_scores: torch.Tensor, V_bnhd: torch.Tensor) -> torch.Tensor:
     """
     Zero-copy differentiable causal exponential decay operator in native (B, N, H, D) layout.
     """
-    out: torch.Tensor = ChunkedFlashDecayBNHDFunction.apply(lam_scores, V_bnhd)
-    return out
+    if _HAS_CUSTOM_OP and not (V_bnhd.dtype == torch.float64 or lam_scores.dtype == torch.float64):
+        out, _, _, _ = _flash_decay_fwd_op(lam_scores, V_bnhd, True)
+        return out
+    out_legacy: torch.Tensor = ChunkedFlashDecayBNHDFunction.apply(lam_scores, V_bnhd)
+    return out_legacy

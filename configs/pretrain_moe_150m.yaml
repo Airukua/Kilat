@@ -95,6 +95,7 @@ training:
   precision: bf16
   logging_steps: 50
   eval_steps: 1000
+  eval_max_batches: 150
   save_steps: 1000
   save_total_limit: 5
   early_stopping_patience: 10

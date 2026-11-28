@@ -724,6 +724,53 @@ class SwiGLU(nn.Module):
         return self.down(self.drop(F.silu(self.gate(x)) * self.up(x)))
 
 
+class RoutedSwiGLUExperts(nn.Module):
+    """3D fused SwiGLU experts with strict=True migration for legacy ModuleList checkpoints."""
+
+    def __init__(self, num_experts: int, dim: int, ff_mult: float = 8 / 3, dropout: float = 0.0):
+        super().__init__()
+        hidden = max(64, ((int(dim * ff_mult) + 63) // 64) * 64)
+        self.num_experts = num_experts
+        self.dim = dim
+        self.hidden_dim = hidden
+        self.drop: nn.Module = nn.Dropout(dropout) if dropout > 0.0 else nn.Identity()
+        self.gate_up_proj = nn.Parameter(torch.empty(num_experts, 2 * hidden, dim))
+        self.down_proj = nn.Parameter(torch.empty(num_experts, dim, hidden))
+
+    def __len__(self) -> int:
+        return self.num_experts
+
+    def forward_expert(self, idx: int, x: torch.Tensor) -> torch.Tensor:
+        w_gu = self.gate_up_proj[idx].to(x.dtype) if self.gate_up_proj.dtype != x.dtype else self.gate_up_proj[idx]
+        w_dn = self.down_proj[idx].to(x.dtype) if self.down_proj.dtype != x.dtype else self.down_proj[idx]
+        gate, up = F.linear(x, w_gu).chunk(2, dim=-1)
+        return F.linear(self.drop(F.silu(gate) * up), w_dn)
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        gu_key = f"{prefix}gate_up_proj"
+        dn_key = f"{prefix}down_proj"
+        if gu_key not in state_dict and f"{prefix}0.gate.weight" in state_dict:
+            gates, ups, downs = [], [], []
+            complete = True
+            for i in range(self.num_experts):
+                gk, uk, dk = f"{prefix}{i}.gate.weight", f"{prefix}{i}.up.weight", f"{prefix}{i}.down.weight"
+                if gk in state_dict and uk in state_dict and dk in state_dict:
+                    gates.append(state_dict.pop(gk))
+                    ups.append(state_dict.pop(uk))
+                    downs.append(state_dict.pop(dk))
+                else:
+                    complete = False
+                    break
+            if complete:
+                state_dict[gu_key] = torch.stack([torch.cat([g, u], dim=0) for g, u in zip(gates, ups)], dim=0)
+                state_dict[dn_key] = torch.stack(downs, dim=0)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+
+
 class DeepSeekMoE(nn.Module):
     def __init__(
         self,
@@ -762,8 +809,11 @@ class DeepSeekMoE(nn.Module):
         self.shared_experts = nn.ModuleList(
             [SwiGLU(dim, ff_mult=ff_mult, dropout=dropout) for _ in range(num_shared_experts)]
         )
-        self.routed_experts = nn.ModuleList(
-            [SwiGLU(dim, ff_mult=expert_ff_mult, dropout=dropout) for _ in range(self.total_routed_experts)]
+        self.routed_experts = RoutedSwiGLUExperts(
+            num_experts=self.total_routed_experts,
+            dim=dim,
+            ff_mult=expert_ff_mult,
+            dropout=dropout,
         )
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
@@ -807,7 +857,7 @@ class DeepSeekMoE(nn.Module):
             split_sizes = counts.tolist()
             input_chunks = torch.split(sorted_inputs, split_sizes, dim=0)
             out_chunks = [
-                self.routed_experts[idx](chunk)
+                self.routed_experts.forward_expert(idx, chunk)
                 for idx, (chunk, cnt) in enumerate(zip(input_chunks, split_sizes))
                 if cnt > 0
             ]

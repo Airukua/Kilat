@@ -234,7 +234,12 @@ class Saboteur:
                     shared_out = torch.zeros_like(x)
                     for s_exp in _m.shared_experts:
                         shared_out = shared_out + s_exp(x)
-                    routed_out = topk_w[:, :1].to(x.dtype) * _m.routed_experts[0](x_flat)
+                    exp0_out = (
+                        _m.routed_experts.forward_expert(0, x_flat)
+                        if hasattr(_m.routed_experts, "forward_expert")
+                        else _m.routed_experts[0](x_flat)
+                    )
+                    routed_out = topk_w[:, :1].to(x.dtype) * exp0_out
                     return shared_out + routed_out.reshape(B, S, D), x.sum() * 0.0
 
                 setattr(mod, "forward", _collapsed_fwd)
@@ -274,10 +279,15 @@ class Saboteur:
                     for s_exp in _m.shared_experts:
                         shared_out = shared_out + s_exp(x)
                     routed_out = torch.zeros_like(x_flat)
-                    for e_id, exp in enumerate(_m.routed_experts):
+                    for e_id in range(len(_m.routed_experts)):
                         mask = idx.squeeze(-1) == e_id
                         if bool(mask.any().item()):
-                            routed_out[mask] = routed_out[mask] + w_norm[mask].to(x.dtype) * exp(x_flat[mask])
+                            exp_out = (
+                                _m.routed_experts.forward_expert(e_id, x_flat[mask])
+                                if hasattr(_m.routed_experts, "forward_expert")
+                                else _m.routed_experts[e_id](x_flat[mask])
+                            )
+                            routed_out[mask] = routed_out[mask] + w_norm[mask].to(x.dtype) * exp_out
                     return shared_out + routed_out.reshape(B, S, D), x.sum() * 0.0
 
                 setattr(mod, "forward", _buggy_top1_fwd)

@@ -1,4 +1,5 @@
 from __future__ import annotations
+import bisect
 import glob
 import json
 import math
@@ -452,23 +453,21 @@ class PretrainingDataset(Dataset):
         if self._backend == "multifile_memmap":
             start = idx * self.memmap_stride
             if self.return_tensors and self._memmap_cumsum is not None and self._memmap_files is not None:
-                import bisect
-
                 file_idx = bisect.bisect_right(self._memmap_cumsum, start)
                 prev_cumsum = self._memmap_cumsum[file_idx - 1] if file_idx > 0 else 0
                 offset = start - prev_cumsum
                 mmap = self._memmap_files[file_idx]
                 if offset + self.chunk_size <= len(mmap):
-                    arr = np.asarray(mmap[offset : offset + self.chunk_size], dtype=np.int64)
-                    return {self.key_name: torch.from_numpy(arr.copy())}
+                    arr = np.array(mmap[offset : offset + self.chunk_size], dtype=np.int64, copy=True)
+                    return {self.key_name: torch.from_numpy(arr)}
             token_ids: Any = self._get_tokens_from_multifile(start, start + self.chunk_size)
 
         elif self._backend == "memmap":
             assert self._single_memmap is not None
             start = idx * self.memmap_stride
             if self.return_tensors:
-                arr = np.asarray(self._single_memmap[start : start + self.chunk_size], dtype=np.int64)
-                return {self.key_name: torch.from_numpy(arr.copy())}
+                arr = np.array(self._single_memmap[start : start + self.chunk_size], dtype=np.int64, copy=True)
+                return {self.key_name: torch.from_numpy(arr)}
             token_ids = self._single_memmap[start : start + self.chunk_size].tolist()
 
         elif self._backend == "parquet":

@@ -124,10 +124,15 @@ def _run_fp64_gradchecks() -> int:
             for slot in range(mod.effective_active_experts):
                 idx_s = topk_idx.reshape(-1, mod.effective_active_experts)[:, slot]
                 w_s = topk_w.reshape(-1, mod.effective_active_experts)[:, slot : slot + 1]
-                for e_id, exp in enumerate(mod.routed_experts):
+                for e_id in range(len(mod.routed_experts)):
                     mask = idx_s == e_id
                     if mask.any():
-                        out[mask] = out[mask] + w_s[mask] * exp(flat_x[mask])
+                        exp_out = (
+                            mod.routed_experts.forward_expert(e_id, flat_x[mask])
+                            if hasattr(mod.routed_experts, "forward_expert")
+                            else mod.routed_experts[e_id](flat_x[mask])
+                        )
+                        out[mask] = out[mask] + w_s[mask] * exp_out
             return out.reshape_as(inp)
 
         rw_var = moe.router.weight.detach().clone().requires_grad_(True)
