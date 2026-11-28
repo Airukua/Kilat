@@ -140,6 +140,7 @@ class KilatConfig(BaseConfig):
         aux_loss_coef: float = kwargs.pop("aux_loss_coef", 0.01)
         device_balance_coef: float = kwargs.pop("device_balance_coef", 0.001)
         router_balance_mode: Literal["aux_loss", "bias_free"] = kwargs.pop("router_balance_mode", "aux_loss")
+        bias_update_speed: float = kwargs.pop("bias_update_speed", 1e-3)
         embd_drop: float = kwargs.pop("embd_drop", 0.0)
         resid_drop: float = kwargs.pop("resid_drop", 0.0)
         z_loss_coef: float = kwargs.pop("z_loss_coef", 0.0)
@@ -202,6 +203,7 @@ class KilatConfig(BaseConfig):
         self.aux_loss_coef = aux_loss_coef
         self.device_balance_coef = device_balance_coef
         self.router_balance_mode = router_balance_mode
+        self.bias_update_speed = float(bias_update_speed)
 
         # Regularisation & Stability
         self.embd_drop = embd_drop
@@ -310,6 +312,8 @@ class KilatConfig(BaseConfig):
             raise ValueError(
                 f"router_balance_mode must be 'aux_loss' or 'bias_free', got {self.router_balance_mode!r}."
             )
+        if self.bias_update_speed < 0.0:
+            raise ValueError(f"bias_update_speed must be >= 0.0, got {self.bias_update_speed}.")
         if self.z_loss_coef < 0.0:
             raise ValueError(f"z_loss_coef must be >= 0.0, got {self.z_loss_coef}.")
 

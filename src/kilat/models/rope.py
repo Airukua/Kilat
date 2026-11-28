@@ -392,6 +392,69 @@ class RotaryPositionalEmbedding(nn.Module):
         return self.cos_cache, self.sin_cache
 
 
+class RoPECache:
+    """
+    Lightweight, non-persistent model-level RoPE (cos, sin) cache.
+
+    Not an ``nn.Module`` and registers no persistent buffers, guaranteeing
+    100% identical ``state_dict()`` keys across existing checkpoints and safe
+    lazy initialization even on ``meta`` devices.
+    """
+
+    def __init__(
+        self,
+        rope_dim: int,
+        max_seq_len: int = 2048,
+        base: float = 10000.0,
+        yarn_scale: Optional[float] = None,
+        yarn_base_seq_len: int = 4096,
+    ) -> None:
+        self.rope_dim = int(rope_dim)
+        self.max_seq_len = max(1, int(max_seq_len))
+        self.base = float(base)
+        self.yarn_scale = yarn_scale
+        self.yarn_base_seq_len = int(yarn_base_seq_len)
+        self._cached_len = 0
+        self._cos: Optional[torch.Tensor] = None
+        self._sin: Optional[torch.Tensor] = None
+
+    def get(
+        self,
+        seq_len: int,
+        offset: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Return sliced ``(cos, sin)`` of shape ``(1, 1, seq_len, rope_dim)``."""
+        needed = offset + seq_len
+        if (
+            self._cos is None
+            or self._sin is None
+            or needed > self._cached_len
+            or self._cos.device != device
+            or self._cos.dtype != dtype
+        ):
+            alloc_len = max(needed, self.max_seq_len, self._cached_len)
+            scale = self.yarn_scale if self.yarn_scale is not None else 1.0
+            cos, sin = build_rope_cache(
+                seq_len=alloc_len,
+                rope_dim=self.rope_dim,
+                device=device,
+                dtype=dtype,
+                base=self.base,
+                offset=0,
+                scale=scale,
+                original_max_position_embeddings=self.yarn_base_seq_len,
+            )
+            self._cos = cos
+            self._sin = sin
+            self._cached_len = alloc_len
+        return (
+            self._cos[:, :, offset : offset + seq_len, :],
+            self._sin[:, :, offset : offset + seq_len, :],
+        )
+
+
 # Convenience function for quick RoPE application without full module
 def rope(
     x: torch.Tensor,

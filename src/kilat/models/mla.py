@@ -12,6 +12,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .kernels.flash_mla import can_use_triton_flash_mla, triton_flash_mla
 from .norm import RMSNorm
 from .rope import apply_rotary_pos_emb, build_rope_cache
 
@@ -27,16 +28,26 @@ def fused_recall_attention(
     past_seq_len: int,
     dropout_p: float = 0.0,
 ) -> torch.Tensor:
-    """Decoupled-RoPE recall attention in ONE fused ``scaled_dot_product_attention`` call.
+    """Decoupled-RoPE recall attention via fused Triton FlashMLA or SDPA.
 
-    Mathematically identical to ``softmax((Q_sem K_sem^T + Q_rope K_rope^T) / scale + causal) V``
-    because the two score terms are one dot product over the concatenated ``[sem | rope]`` head
-    dimension. Replaces explicit ``(B, H, N, N)`` fp32 score/softmax buffers with SDPA.
+    Mathematically identical to ``softmax((Q_sem K_sem^T + Q_rope K_rope^T) / scale + causal) V``.
+    On CUDA BF16/FP16 prefill/training with supported power-of-2 head dimensions, routes
+    directly to ``triton_flash_mla`` without concatenating Q/K, zero-padding V, or expanding
+    shared 1-head ``k_rope`` in HBM. Falls back seamlessly to PyTorch SDPA otherwise.
     """
+    if can_use_triton_flash_mla(q_sem, q_rope, k_rope, past_seq_len, dropout_p):
+        assert q_rope is not None and k_rope is not None
+        return triton_flash_mla(q_sem, k_sem, v, q_rope, k_rope, scale)
+
     head_dim = q_sem.shape[-1]
     if q_rope is not None and k_rope is not None:
+        k_rope_in = (
+            k_rope.expand(q_sem.shape[0], q_sem.shape[1], k_rope.shape[2], k_rope.shape[3])
+            if (k_rope.ndim == 4 and k_rope.shape[1] == 1 and q_sem.shape[1] > 1)
+            else k_rope
+        )
         q = torch.cat([q_sem, q_rope], dim=-1)
-        k = torch.cat([k_sem, k_rope], dim=-1)
+        k = torch.cat([k_sem, k_rope_in], dim=-1)
     else:
         q, k = q_sem, k_sem
     pad = q.shape[-1] - head_dim
@@ -106,11 +117,19 @@ def apply_rope_to_tokens(
     rope_base: float = 10000.0,
     yarn_scale: Optional[float] = None,
     yarn_base_seq_len: int = 4096,
+    cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> torch.Tensor:
     """Apply rotary position embedding to 4D tensor (B, H, N, Rd)."""
     _, _, N, Rd = t.shape
     if Rd != rope_dim:
         raise ValueError(f"Expected rope_dim={rope_dim}, got {Rd}")
+
+    if cos_sin is not None:
+        cos, sin = cos_sin
+        if cos.dtype != t.dtype:
+            cos = cos.to(t.dtype)
+            sin = sin.to(t.dtype)
+        return apply_rotary_pos_emb(t, cos, sin)
 
     cos, sin = build_rope_cache(
         seq_len=N,

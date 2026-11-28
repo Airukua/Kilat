@@ -319,6 +319,11 @@ class MainConfig:
         return self.model.router_balance_mode
 
     @property
+    def bias_update_speed(self) -> float:
+        """DeepSeek-V3 bias_free router update step size (delegated from model)."""
+        return self.model.bias_update_speed
+
+    @property
     def z_loss_coef(self) -> float:
         """PaLM logit z-loss coefficient (delegated from model)."""
         return self.model.z_loss_coef
@@ -574,6 +579,21 @@ class MainConfig:
     def seed(self) -> int:
         """Random seed (delegated from training)."""
         return self.training.seed
+
+    @property
+    def use_chunked_loss(self) -> Any:
+        """Chunked linear cross-entropy mode (delegated from training)."""
+        return self.training.use_chunked_loss
+
+    @property
+    def tf32(self) -> Optional[bool]:
+        """CUDA TF32 matmul/cudnn toggle (delegated from training)."""
+        return self.training.tf32
+
+    @property
+    def ddp_find_unused_parameters(self) -> Optional[bool]:
+        """DDP unused-parameter detection override (delegated from training)."""
+        return self.training.ddp_find_unused_parameters
 
     # ========== Serialisation / I/O methods ==========
     def to_dict(self) -> dict[str, Any]:

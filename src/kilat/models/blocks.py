@@ -132,6 +132,7 @@ class Block(nn.Module):
         aux_loss_coef: float = kwargs.pop("aux_loss_coef", 0.01)
         device_balance_coef: float = kwargs.pop("device_balance_coef", 0.0)
         router_balance_mode: Literal["aux_loss", "bias_free"] = kwargs.pop("router_balance_mode", "aux_loss")
+        bias_update_speed: float = kwargs.pop("bias_update_speed", 1e-3)
         resid_drop: float = kwargs.pop("resid_drop", 0.0)
         debug_nan_checks: bool = kwargs.pop("debug_nan_checks", False)
 
@@ -160,6 +161,7 @@ class Block(nn.Module):
             aux_loss_coef = float(config.aux_loss_coef)
             device_balance_coef = float(getattr(config, "device_balance_coef", 0.0))
             router_balance_mode = getattr(config, "router_balance_mode", "aux_loss")
+            bias_update_speed = float(getattr(config, "bias_update_speed", 1e-3))
             resid_drop = float(config.resid_drop)
             debug_nan_checks = bool(getattr(config, "debug_nan_checks", False))
 
@@ -209,6 +211,7 @@ class Block(nn.Module):
             aux_loss_coef=aux_loss_coef,
             device_balance_coef=device_balance_coef,
             router_balance_mode=router_balance_mode,
+            bias_update_speed=bias_update_speed,
             debug_nan_checks=debug_nan_checks,
         )
 
@@ -221,6 +224,7 @@ class Block(nn.Module):
         x: torch.Tensor,
         past_key_values: Optional[Tuple] = None,
         use_cache: bool = False,
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple]]:
         """
         Forward pass with pre-norm, residual connections, and KV-cache support.
@@ -277,11 +281,19 @@ class Block(nn.Module):
         # The attention module returns either:
         # - use_cache=False: just the output tensor
         # - use_cache=True: (output, cache_tuple)
-        attn_out = self.attn(
-            self.rms1(x),
-            past_key_values=past_key_values,
-            use_cache=use_cache,
-        )
+        if rope_cos_sin is not None and self.use_rope:
+            attn_out = self.attn(
+                self.rms1(x),
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+                rope_cos_sin=rope_cos_sin,
+            )
+        else:
+            attn_out = self.attn(
+                self.rms1(x),
+                past_key_values=past_key_values,
+                use_cache=use_cache,
+            )
         
         # Unpack attention output based on whether caching is enabled.
         # This conditional maintains backward compatibility: existing training

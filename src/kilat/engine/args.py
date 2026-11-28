@@ -173,10 +173,17 @@ class TrainingArguments:
         metric_for_best_model: str = kwargs.pop("metric_for_best_model", "eval_loss")
         greater_is_better: Optional[bool] = kwargs.pop("greater_is_better", None)
 
-        # Reporting
+        # Reporting & engine optimizations
         report_to: Union[str, list[str]] = kwargs.pop("report_to", "none")
         run_name: Optional[str] = kwargs.pop("run_name", None)
         torch_compile: bool = kwargs.pop("torch_compile", False)
+        use_chunked_loss: Union[bool, Literal["auto"]] = kwargs.pop("use_chunked_loss", "auto")
+        tf32: Optional[bool] = kwargs.pop("tf32", None)
+        ddp_find_unused_parameters: Optional[bool] = kwargs.pop("ddp_find_unused_parameters", None)
+        if use_chunked_loss not in ("auto", True, False):
+            raise ValueError(
+                f"use_chunked_loss must be 'auto', True, or False, got {use_chunked_loss!r}."
+            )
 
         # ── training mode ────────────────────────────────────────────────
         if training_mode not in ("steps", "epochs"):
@@ -249,6 +256,11 @@ class TrainingArguments:
 
         self.run_name = run_name
         self.torch_compile = bool(torch_compile)
+        self.use_chunked_loss: Union[bool, Literal["auto"]] = use_chunked_loss
+        self.tf32: Optional[bool] = None if tf32 is None else bool(tf32)
+        self.ddp_find_unused_parameters: Optional[bool] = (
+            None if ddp_find_unused_parameters is None else bool(ddp_find_unused_parameters)
+        )
         self.seed = seed
 
 
@@ -305,6 +317,9 @@ class TrainingArguments:
             "report_to": list(self.report_to),
             "run_name": self.run_name,
             "torch_compile": self.torch_compile,
+            "use_chunked_loss": self.use_chunked_loss,
+            "tf32": self.tf32,
+            "ddp_find_unused_parameters": self.ddp_find_unused_parameters,
             "seed": self.seed,
         }
 

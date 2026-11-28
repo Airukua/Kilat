@@ -7,6 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from kilat.models.kernels.swiglu import triton_silu_mul
 from kilat.utils.validators import (
     validate_choice,
     validate_finite_tensor,
@@ -17,6 +18,19 @@ from kilat.utils.validators import (
     validate_tensor_last_dim,
     validate_tensor_rank,
 )
+
+_GROUPED_MM_FN = getattr(F, "grouped_mm", getattr(torch, "_grouped_mm", None))
+
+
+def _is_native_grouped_mm_device(device: torch.device) -> bool:
+    """Return True on SM90+ (Hopper/Blackwell) CUDA GPUs with native CUTLASS grouped_mm."""
+    if _GROUPED_MM_FN is None or device.type != "cuda":
+        return False
+    try:
+        major, _ = torch.cuda.get_device_capability(device)
+        return major >= 9
+    except Exception:
+        return False
 
 
 class SwiGLU(nn.Module):
@@ -51,7 +65,7 @@ class SwiGLU(nn.Module):
             raise ValueError(f"x must have rank >= 2, got shape {tuple(x.shape)}")
         validate_tensor_last_dim(x, self.down.out_features, "x")
 
-        out = self.down(self.drop(F.silu(self.gate(x)) * self.up(x)))
+        out = self.down(self.drop(triton_silu_mul(self.gate(x), self.up(x))))
         if self.debug_nan_checks:
             return validate_finite_tensor(out, "SwiGLU output")
         return out
@@ -82,6 +96,7 @@ class DeepSeekMoE(nn.Module):
     ) -> None:
         super().__init__()
         renormalize_topk: bool = kwargs.pop("renormalize_topk", True)
+        bias_update_speed: float = kwargs.pop("bias_update_speed", 1e-3)
         debug_nan_checks: bool = kwargs.pop("debug_nan_checks", False)
         validate_positive_int("dim", dim)
         validate_positive_int("num_routed_experts", num_routed_experts)
@@ -91,6 +106,8 @@ class DeepSeekMoE(nn.Module):
         validate_less_equal("active_experts", active_experts, num_routed_experts)
         validate_probability("dropout", dropout)
         validate_choice("router_balance_mode", router_balance_mode, ("aux_loss", "bias_free"))
+        if bias_update_speed < 0.0:
+            raise ValueError(f"bias_update_speed must be >= 0.0, got {bias_update_speed}")
 
         self.dim = dim
         self.num_routed_experts = num_routed_experts
@@ -99,9 +116,11 @@ class DeepSeekMoE(nn.Module):
         self.fine_grained_factor = fine_grained_factor
         self.total_routed_experts = num_routed_experts * fine_grained_factor
         self.effective_active_experts = active_experts * fine_grained_factor
+        self.dropout = float(dropout)
         self.aux_loss_coef = aux_loss_coef
         self.device_balance_coef = device_balance_coef
         self.router_balance_mode = router_balance_mode
+        self.bias_update_speed = float(bias_update_speed)
         self.renormalize_topk = renormalize_topk
         self.debug_nan_checks = debug_nan_checks
 
@@ -177,16 +196,39 @@ class DeepSeekMoE(nn.Module):
         return (shared_out.reshape(-1, D) + routed_out).reshape(B, S, D), total_aux
 
     @torch.no_grad()
-    def update_expert_bias(self, gamma: float = 1e-3) -> None:
+    def update_expert_bias(self, gamma: Optional[float] = None) -> None:
         """
         DeepSeek-V3 auxiliary-loss-free dynamic router bias update:
             b_i <- b_i + gamma * sign(1 / N_r - f_i)
         """
         if self.router_balance_mode != "bias_free" or self._last_router_stats is None:
             return
+        step_gamma = self.bias_update_speed if gamma is None else float(gamma)
         frac = self._last_router_stats["expert_fraction"].to(self.expert_bias.dtype)
         target = 1.0 / float(self.total_routed_experts)
-        self.expert_bias.add_(gamma * torch.sign(target - frac))
+        self.expert_bias.add_(step_gamma * torch.sign(target - frac))
+
+    def _run_grouped_mm_dispatch(
+        self,
+        sorted_inputs: torch.Tensor,
+        sorted_weights: torch.Tensor,
+        counts: torch.Tensor,
+    ) -> torch.Tensor:
+        """Zero-sync grouped GEMM dispatch on SM90+ preserving exact ModuleList parameters."""
+        dtype = sorted_inputs.dtype
+        w_gate = torch.stack([e.gate.weight.t() for e in self.routed_experts], dim=0)
+        w_up = torch.stack([e.up.weight.t() for e in self.routed_experts], dim=0)
+        w_down = torch.stack([e.down.weight.t() for e in self.routed_experts], dim=0)
+        if w_gate.dtype != dtype:
+            w_gate = w_gate.to(dtype)
+            w_up = w_up.to(dtype)
+            w_down = w_down.to(dtype)
+        offs = counts.cumsum(0, dtype=torch.int32)
+        x_contig = sorted_inputs.contiguous()
+        g_out = _GROUPED_MM_FN(x_contig, w_gate, offs=offs)
+        u_out = _GROUPED_MM_FN(x_contig, w_up, offs=offs)
+        act = triton_silu_mul(g_out, u_out)
+        return _GROUPED_MM_FN(act.contiguous(), w_down, offs=offs) * sorted_weights
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         validate_tensor_rank(x, 3, "x")
@@ -197,10 +239,12 @@ class DeepSeekMoE(nn.Module):
         N_r = self.total_routed_experts
         K_eff = self.effective_active_experts
 
-        # 1. Shared experts (supports num_shared_experts == 0 cleanly)
-        if self.num_shared_experts > 0:
-            shared_output = torch.zeros_like(x)
-            for s_expert in self.shared_experts:
+        # 1. Shared experts (supports num_shared_experts == 0 cleanly; avoids zero buffer when == 1)
+        if self.num_shared_experts == 1:
+            shared_output = self.shared_experts[0](x)
+        elif self.num_shared_experts > 1:
+            shared_output = self.shared_experts[0](x)
+            for s_expert in self.shared_experts[1:]:
                 shared_output = shared_output + s_expert(x)
         else:
             shared_output = torch.zeros_like(x)
@@ -222,21 +266,33 @@ class DeepSeekMoE(nn.Module):
         if K_eff > 1 and self.renormalize_topk:
             topk_weights = topk_weights / (topk_weights.sum(dim=-1, keepdim=True) + 1e-12)
 
-        # 3. Token-sorted batched expert dispatch (eliminates per-expert .any() boolean mask syncs)
+        # 3. Token-sorted / zero-sync grouped expert dispatch
         flat_expert_ids = topk_indices.reshape(-1)  # (T * K_eff,)
         flat_weights = topk_weights.reshape(-1)  # (T * K_eff,)
         counts = torch.bincount(flat_expert_ids, minlength=N_r)  # (N_r,)
 
         routed_output = torch.zeros_like(x_flat)
         if num_tokens > 0:
-            if torch.compiler.is_compiling():
-                # Static-graph friendly branch for torch.compile(fullgraph=True)
+            use_grouped_mm = (
+                x.dtype in (torch.bfloat16, torch.float16)
+                and self.dropout == 0.0
+                and _is_native_grouped_mm_device(x.device)
+            )
+            if use_grouped_mm:
+                _, perm = flat_expert_ids.sort()
+                sorted_token_ids = torch.div(perm, K_eff, rounding_mode="floor")
+                sorted_weights = flat_weights.index_select(0, perm).to(x.dtype).unsqueeze(-1)
+                sorted_inputs = x_flat.index_select(0, sorted_token_ids)
+                sorted_outputs = self._run_grouped_mm_dispatch(sorted_inputs, sorted_weights, counts)
+                routed_output.index_add_(0, sorted_token_ids, sorted_outputs)
+            elif torch.compiler.is_compiling():
+                # Static-graph friendly branch for torch.compile(fullgraph=True) on non-SM90
                 for expert_idx, expert in enumerate(self.routed_experts):
                     match = topk_indices == expert_idx  # (T, K_eff)
                     token_w = (topk_weights * match.to(router_dtype)).sum(dim=-1, keepdim=True).to(x.dtype)
                     routed_output = routed_output + token_w * expert(x_flat)
             else:
-                sorted_expert_ids, perm = flat_expert_ids.sort()
+                _, perm = flat_expert_ids.sort()
                 sorted_token_ids = torch.div(perm, K_eff, rounding_mode="floor")
                 sorted_weights = flat_weights.index_select(0, perm).to(x.dtype).unsqueeze(-1)
                 sorted_inputs = x_flat.index_select(0, sorted_token_ids)
@@ -314,6 +370,7 @@ class FeedForward(nn.Module):
         super().__init__()
         device_balance_coef: float = kwargs.pop("device_balance_coef", 0.001)
         router_balance_mode: Literal["aux_loss", "bias_free"] = kwargs.pop("router_balance_mode", "aux_loss")
+        bias_update_speed: float = kwargs.pop("bias_update_speed", 1e-3)
         debug_nan_checks: bool = kwargs.pop("debug_nan_checks", False)
         if config is not None:
             dim = int(config.n_embd)
@@ -327,6 +384,7 @@ class FeedForward(nn.Module):
             aux_loss_coef = float(config.aux_loss_coef)
             device_balance_coef = float(getattr(config, "device_balance_coef", 0.0))
             router_balance_mode = getattr(config, "router_balance_mode", "aux_loss")
+            bias_update_speed = float(getattr(config, "bias_update_speed", 1e-3))
             debug_nan_checks = bool(getattr(config, "debug_nan_checks", False))
 
         if dim is None:
@@ -361,6 +419,7 @@ class FeedForward(nn.Module):
                 aux_loss_coef=aux_loss_coef,
                 device_balance_coef=device_balance_coef,
                 router_balance_mode=router_balance_mode,
+                bias_update_speed=bias_update_speed,
                 debug_nan_checks=debug_nan_checks,
             )
             self.num_experts = num_experts

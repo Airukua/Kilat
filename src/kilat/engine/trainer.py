@@ -278,6 +278,13 @@ class KilatTrainer:
         # Reproducibility – set all random seeds early
         self._set_seed(args.seed)
 
+        # TF32 acceleration on Ampere+ CUDA (disabled by default for strict fp32 mode)
+        if self.device.type == "cuda":
+            tf32_override = getattr(args, "tf32", None)
+            use_tf32 = (args.precision != "fp32") if tf32_override is None else bool(tf32_override)
+            torch.backends.cuda.matmul.allow_tf32 = use_tf32
+            torch.backends.cudnn.allow_tf32 = use_tf32
+
         # Distributed Data Parallel wrapping
         if is_distributed_initialized() and not isinstance(self.model, nn.parallel.DistributedDataParallel):
             if self.device.type == "cuda":
@@ -290,10 +297,16 @@ class KilatTrainer:
                 device_ids = [dev_idx]
             else:
                 device_ids = None
+            ddp_override = getattr(args, "ddp_find_unused_parameters", None)
+            if ddp_override is not None:
+                find_unused = bool(ddp_override)
+            else:
+                raw_cfg = getattr(self._unwrap_model(), "config", None)
+                find_unused = getattr(raw_cfg, "ffn_mode", "moe") == "moe"
             self.model = nn.parallel.DistributedDataParallel(
                 self.model,
                 device_ids=device_ids,
-                find_unused_parameters=True,
+                find_unused_parameters=find_unused,
             )
 
         # Mixed precision setup
@@ -587,9 +600,9 @@ class KilatTrainer:
         )
 
         self.model.train()
-        acc_loss = 0.0
-        acc_ce_loss = 0.0
-        acc_aux_loss = 0.0
+        acc_loss_t: Optional[torch.Tensor] = None
+        acc_ce_t: Optional[torch.Tensor] = None
+        acc_aux_t: Optional[torch.Tensor] = None
         acc_steps = 0
         grad_acc = args.gradient_accumulation_steps
 
@@ -637,14 +650,14 @@ class KilatTrainer:
 
             self.callback_handler.on_step_begin(self.state, self.control)
 
-            loss = self._forward_backward(
+            loss_t, ce_t, aux_t = self._forward_backward_tensors(
                 batch,
                 is_last_accumulation_step=(acc_steps + 1) >= grad_acc,
                 accum_divisor=grad_acc,
             )
-            acc_loss += loss
-            acc_ce_loss += self._last_ce_loss if self._last_ce_loss is not None else loss
-            acc_aux_loss += self._last_aux_loss if self._last_aux_loss is not None else 0.0
+            acc_loss_t = loss_t if acc_loss_t is None else (acc_loss_t + loss_t)
+            acc_ce_t = ce_t if acc_ce_t is None else (acc_ce_t + ce_t)
+            acc_aux_t = aux_t if acc_aux_t is None else (acc_aux_t + aux_t)
             acc_steps += 1
 
             self.callback_handler.on_substep_end(self.state, self.control)
@@ -652,12 +665,14 @@ class KilatTrainer:
             if acc_steps >= grad_acc:
                 self._optimizer_step()
                 self.state.global_step += 1
-                avg_loss = acc_loss / grad_acc
-                avg_ce_loss = acc_ce_loss / grad_acc
-                avg_aux_loss = acc_aux_loss / grad_acc
-                acc_loss = 0.0
-                acc_ce_loss = 0.0
-                acc_aux_loss = 0.0
+                assert acc_loss_t is not None and acc_ce_t is not None and acc_aux_t is not None
+                avg_vals = (torch.stack([acc_loss_t, acc_ce_t, acc_aux_t]) / float(grad_acc)).tolist()
+                avg_loss, avg_ce_loss, avg_aux_loss = float(avg_vals[0]), float(avg_vals[1]), float(avg_vals[2])
+                self._last_ce_loss = avg_ce_loss
+                self._last_aux_loss = avg_aux_loss
+                acc_loss_t = None
+                acc_ce_t = None
+                acc_aux_t = None
                 acc_steps = 0
 
                 step_bar.update(1)
@@ -728,9 +743,9 @@ class KilatTrainer:
             dynamic_ncols=True,
         )
 
-        acc_loss = 0.0
-        acc_ce_loss = 0.0
-        acc_aux_loss = 0.0
+        acc_loss_t: Optional[torch.Tensor] = None
+        acc_ce_t: Optional[torch.Tensor] = None
+        acc_aux_t: Optional[torch.Tensor] = None
         acc_steps = 0
         window_size = grad_acc
 
@@ -754,14 +769,14 @@ class KilatTrainer:
 
             self.callback_handler.on_step_begin(self.state, self.control)
 
-            loss = self._forward_backward(
+            loss_t, ce_t, aux_t = self._forward_backward_tensors(
                 batch,
                 is_last_accumulation_step=is_last_acc_step,
                 accum_divisor=window_size,
             )
-            acc_loss += loss
-            acc_ce_loss += self._last_ce_loss if self._last_ce_loss is not None else loss
-            acc_aux_loss += self._last_aux_loss if self._last_aux_loss is not None else 0.0
+            acc_loss_t = loss_t if acc_loss_t is None else (acc_loss_t + loss_t)
+            acc_ce_t = ce_t if acc_ce_t is None else (acc_ce_t + ce_t)
+            acc_aux_t = aux_t if acc_aux_t is None else (acc_aux_t + aux_t)
             acc_steps += 1
 
             self.callback_handler.on_substep_end(self.state, self.control)
@@ -769,12 +784,14 @@ class KilatTrainer:
             if is_last_acc_step:
                 self._optimizer_step()
                 self.state.global_step += 1
-                avg_loss = acc_loss / acc_steps
-                avg_ce_loss = acc_ce_loss / acc_steps
-                avg_aux_loss = acc_aux_loss / acc_steps
-                acc_loss = 0.0
-                acc_ce_loss = 0.0
-                acc_aux_loss = 0.0
+                assert acc_loss_t is not None and acc_ce_t is not None and acc_aux_t is not None
+                avg_vals = (torch.stack([acc_loss_t, acc_ce_t, acc_aux_t]) / float(acc_steps)).tolist()
+                avg_loss, avg_ce_loss, avg_aux_loss = float(avg_vals[0]), float(avg_vals[1]), float(avg_vals[2])
+                self._last_ce_loss = avg_ce_loss
+                self._last_aux_loss = avg_aux_loss
+                acc_loss_t = None
+                acc_ce_t = None
+                acc_aux_t = None
                 acc_steps = 0
 
                 step_bar.set_postfix(
@@ -810,14 +827,32 @@ class KilatTrainer:
             raw = raw._orig_mod
         return raw
 
-    def _forward_backward(
+    def _should_use_chunked_loss(self) -> bool:
+        """Return True when KilatTransformer should use zero-logits Chunked Linear CE."""
+        if self.compute_loss_fn is not None or not self.model.training:
+            return False
+        mode = getattr(self.args, "use_chunked_loss", "auto")
+        if mode is False:
+            return False
+        if mode == "auto" and not (
+            self.device.type == "cuda" and self.amp_dtype in (torch.bfloat16, torch.float16)
+        ):
+            return False
+        raw = self._unwrap_model()
+        cfg = getattr(raw, "config", None)
+        if getattr(cfg, "model_type", None) != "kilat_transformer":
+            return False
+        return not bool(getattr(cfg, "debug_nan_checks", False))
+
+    def _forward_backward_tensors(
         self,
         batch: Any,
         is_last_accumulation_step: bool,
         accum_divisor: Optional[int] = None,
-    ) -> float:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """
-        Run one forward + backward pass for a single micro‑batch.
+        Run one forward + backward micro-batch with zero host-device syncs.
+        Returns detached scalar tensors ``(loss, ce_loss, aux_loss)`` on device.
         """
         batch = self._batch_to_device(batch)
         self._last_batch = batch
@@ -844,16 +879,40 @@ class KilatTrainer:
             else:
                 scaled_loss.backward()
 
+        loss_det = loss.detach().to(torch.float32)
         raw_model = self._unwrap_model()
         breakdown = getattr(raw_model, "_last_loss_breakdown", None) if self.compute_loss_fn is None else None
         if isinstance(breakdown, dict) and "ce_loss" in breakdown:
-            self._last_ce_loss = float(breakdown["ce_loss"].item())
-            self._last_aux_loss = float(breakdown["aux_loss"].item()) if "aux_loss" in breakdown else 0.0
+            ce_det = breakdown["ce_loss"].detach().to(torch.float32)
+            aux_raw = breakdown.get("aux_loss")
+            aux_det = (
+                aux_raw.detach().to(torch.float32)
+                if isinstance(aux_raw, torch.Tensor)
+                else torch.zeros_like(loss_det)
+            )
         else:
-            self._last_ce_loss = None
-            self._last_aux_loss = None
+            ce_det = loss_det
+            aux_det = torch.zeros_like(loss_det)
+        return loss_det, ce_det, aux_det
 
-        return loss.detach().item()
+    def _forward_backward(
+        self,
+        batch: Any,
+        is_last_accumulation_step: bool,
+        accum_divisor: Optional[int] = None,
+    ) -> float:
+        """
+        Run one forward + backward pass for a single micro-batch (scalar float wrapper).
+        """
+        loss_t, ce_t, aux_t = self._forward_backward_tensors(
+            batch,
+            is_last_accumulation_step=is_last_accumulation_step,
+            accum_divisor=accum_divisor,
+        )
+        vals = torch.stack([loss_t, ce_t, aux_t]).tolist()
+        self._last_ce_loss = float(vals[1])
+        self._last_aux_loss = float(vals[2])
+        return float(vals[0])
 
     def _optimizer_step(self) -> None:
         """
@@ -914,7 +973,10 @@ class KilatTrainer:
             return self.compute_loss_fn(self.model, batch)
 
         if isinstance(batch, dict):
-            outputs = self.model(**batch)
+            if "labels" in batch and "return_logits" not in batch and self._should_use_chunked_loss():
+                outputs = self.model(**batch, return_logits=False)
+            else:
+                outputs = self.model(**batch)
         else:
             outputs = self.model(batch)
 
@@ -1219,15 +1281,19 @@ class KilatTrainer:
         datasets return (e.g., a tuple of (input_ids, attention_mask, labels)).
         This is more robust than assuming a flat dict.
         """
+        non_blocking = self.device.type == "cuda"
         if isinstance(batch, dict):
             return {
-                k: v.to(self.device) if isinstance(v, torch.Tensor) else v
+                k: v.to(self.device, non_blocking=non_blocking) if isinstance(v, torch.Tensor) else v
                 for k, v in batch.items()
             }
         if isinstance(batch, torch.Tensor):
-            return batch.to(self.device)
+            return batch.to(self.device, non_blocking=non_blocking)
         if isinstance(batch, (list, tuple)):
-            moved = [v.to(self.device) if isinstance(v, torch.Tensor) else v for v in batch]
+            moved = [
+                v.to(self.device, non_blocking=non_blocking) if isinstance(v, torch.Tensor) else v
+                for v in batch
+            ]
             return type(batch)(moved)
         return batch
 

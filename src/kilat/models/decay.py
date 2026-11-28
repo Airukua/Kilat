@@ -10,8 +10,12 @@ from typing import Optional, Tuple
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
-from .kernels.flash_decay import compute_decay_normalizer_from_logit, triton_global_decay
+from .kernels.flash_decay import (
+    compute_decay_normalizer_from_logit,
+    triton_global_decay_bnhd,
+)
 
 
 def run_global_decay_recurrence(
@@ -57,10 +61,10 @@ def run_global_decay_recurrence(
 
     compute_dtype = torch.float64 if v_global_flat.dtype == torch.float64 else torch.float32
     lam = torch.sigmoid(log_lambda.to(compute_dtype))  # (n_global_heads,)
-    V_global = v_global_flat.view(B, N, n_global_heads, Dh).transpose(1, 2).contiguous()
 
     # Path A: Stateful incremental decoding or cached prefill continuation
     if has_cache and past_global_state is not None:
+        V_global = v_global_flat.view(B, N, n_global_heads, Dh).transpose(1, 2).contiguous()
         lam_bc = lam.view(1, n_global_heads, 1)
         acc_state = past_global_state.to(compute_dtype)
         V_up = V_global.to(compute_dtype)
@@ -81,21 +85,22 @@ def run_global_decay_recurrence(
         new_state = acc_state if use_cache else None
         return out_global, new_state
 
-    # Path B: Full parallel prefix scan via Triton kernel (CUDA) or analytical fallback (CPU)
-    out_decay = triton_global_decay(
-        lam.to(V_global.dtype) if V_global.dtype == torch.float64 else lam,
-        V_global,
-    )
-    out_global = out_decay.transpose(1, 2).reshape(B, N, n_global_heads * Dh)
+    # Path B: Zero-copy (B, N, H, D) parallel chunked Triton scan (CUDA) or exact analytical fallback (CPU/FP64)
+    V_bnhd = v_global_flat.view(B, N, n_global_heads, Dh)
+    lam_in = lam.to(V_bnhd.dtype) if V_bnhd.dtype == torch.float64 else lam
+    out_decay_bnhd = triton_global_decay_bnhd(lam_in, V_bnhd)
+    out_global = out_decay_bnhd.reshape(B, N, n_global_heads * Dh)
 
     new_state = None
     if use_cache:
-        lam_bc = lam.view(1, n_global_heads, 1)
-        V_up = V_global.to(compute_dtype)
-        acc_state = torch.zeros(B, n_global_heads, Dh, device=v_global_flat.device, dtype=compute_dtype)
-        for t in range(N):
-            acc_state = lam_bc * acc_state + V_up[:, :, t, :]
-        new_state = acc_state
+        if N > 0:
+            # Vectorized singularity-free O(1)-loop final state: sum_{t=0}^{N-1} lam^(N-1-t) * V_t
+            dist = torch.arange(N - 1, -1, -1, device=v_global_flat.device, dtype=compute_dtype)
+            u = F.logsigmoid(log_lambda.to(compute_dtype))  # ln(lam) <= 0; exact 0 at lam -> 1^-
+            weights = torch.exp(dist[:, None] * u[None, :])  # (N, H)
+            new_state = torch.einsum("nh,bnhd->bhd", weights, V_bnhd.to(compute_dtype))
+        else:
+            new_state = torch.zeros(B, n_global_heads, Dh, device=v_global_flat.device, dtype=compute_dtype)
 
     return out_global, new_state
 

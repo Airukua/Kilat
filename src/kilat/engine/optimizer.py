@@ -1,4 +1,5 @@
 from __future__ import annotations
+import inspect
 import logging
 import math
 from typing import Any, Optional
@@ -6,6 +7,7 @@ import torch
 import torch.nn as nn
 
 logger = logging.getLogger(__name__)
+_ADAMW_SUPPORTS_FUSED = "fused" in inspect.signature(torch.optim.AdamW).parameters
 
 
 def create_optimizer(
@@ -96,12 +98,24 @@ def create_optimizer(
         {"params": nodecay_params, "weight_decay": 0.0},
     ]
 
-    return torch.optim.AdamW(
-        optimizer_grouped_parameters,
-        lr=learning_rate,
-        betas=(beta1, beta2),
-        eps=epsilon,
+    all_active = decay_params + nodecay_params
+    use_fused = (
+        _ADAMW_SUPPORTS_FUSED
+        and bool(all_active)
+        and all(
+            p.is_cuda and p.dtype in (torch.float32, torch.float16, torch.bfloat16)
+            for p in all_active
+        )
     )
+    adamw_kwargs: dict[str, Any] = {
+        "lr": learning_rate,
+        "betas": (beta1, beta2),
+        "eps": epsilon,
+    }
+    if use_fused:
+        adamw_kwargs["fused"] = True
+
+    return torch.optim.AdamW(optimizer_grouped_parameters, **adamw_kwargs)
 
 
 def create_scheduler(

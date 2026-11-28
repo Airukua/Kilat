@@ -11,6 +11,8 @@ import torch.nn.functional as F
 from transformers.modeling_outputs import CausalLMOutputWithPast
 
 from .blocks import Block, RMSNorm
+from .kernels.chunked_ce import chunked_linear_cross_entropy
+from .rope import RoPECache
 from kilat.configs.model_config import KilatConfig
 from kilat.configs.main_config import MainConfig
 from kilat.inference.generation_mixin import GenerationMixin
@@ -321,6 +323,21 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
             for i in range(config.n_layer)
         ])
 
+        # Non-persistent model-level RoPE cache (zero state_dict keys; 1x lookup per forward)
+        if config.use_rope:
+            head_dim = config.n_embd // config.n_head
+            rope_dim = config.rope_head_dim if config.rope_head_dim is not None else (head_dim // 2)
+            max_pos = int(getattr(config, "max_position_embeddings", 2048) or 2048)
+            self._rope_cache: Optional[RoPECache] = RoPECache(
+                rope_dim=rope_dim,
+                max_seq_len=max_pos,
+                base=float(getattr(config, "rope_base", 10000.0)),
+                yarn_scale=getattr(config, "yarn_scale", None),
+                yarn_base_seq_len=int(getattr(config, "yarn_base_seq_len", 4096)),
+            )
+        else:
+            self._rope_cache = None
+
         # Final normalisation + LM head
         self.ln_f = RMSNorm(config.n_embd)
         self.lm_head = nn.Linear(config.n_embd, config.vocab_size, bias=False)
@@ -587,6 +604,41 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
         """Replace output embeddings while preserving weight tying."""
         self.lm_head = new_embeddings
 
+    @staticmethod
+    def _resolve_rope_cache_args(
+        x: torch.Tensor,
+        past_key_values: Any,
+    ) -> Tuple[Optional[int], torch.dtype]:
+        """Resolve shared past_seq_len (None if layers disagree) and active autocast dtype."""
+        dev_type = x.device.type
+        try:
+            is_amp = torch.is_autocast_enabled(dev_type)
+        except TypeError:
+            is_amp = torch.is_autocast_enabled() if dev_type == "cuda" else False
+
+        if is_amp:
+            if hasattr(torch, "get_autocast_dtype"):
+                rope_dtype = torch.get_autocast_dtype(dev_type)
+            else:
+                rope_dtype = torch.get_autocast_gpu_dtype()
+        else:
+            rope_dtype = x.dtype
+
+        if all(c is None for c in past_key_values):
+            return 0, rope_dtype
+
+        explicit_lens = {
+            int(getattr(c, "seq_len"))
+            for c in past_key_values
+            if c is not None and getattr(c, "seq_len", None) is not None
+        }
+        has_untracked = any(
+            c is not None and getattr(c, "seq_len", None) is None for c in past_key_values
+        )
+        if not has_untracked and len(explicit_lens) == 1:
+            return next(iter(explicit_lens)), rope_dtype
+        return None, rope_dtype
+
     def forward(
         self,
         input_ids: torch.Tensor,
@@ -594,6 +646,7 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
         return_dict: Optional[bool] = None,
         past_key_values: Optional[Tuple] = None,
         use_cache: Optional[bool] = None,
+        return_logits: Optional[bool] = None,
         **kwargs,
     ) -> Union[Tuple[torch.Tensor, ...], CausalLMOutputWithPast]:
         """
@@ -640,6 +693,18 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
                     f"number of layers ({self.config.n_layer})"
                 )
 
+        # Compute shared model-level RoPE (cos, sin) once for all MLA layers
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        if self._rope_cache is not None:
+            past_seq_len, rope_dtype = self._resolve_rope_cache_args(x, past_key_values)
+            if past_seq_len is not None:
+                rope_cos_sin = self._rope_cache.get(
+                    seq_len=x.shape[1],
+                    offset=past_seq_len,
+                    device=x.device,
+                    dtype=rope_dtype,
+                )
+
         # Pass through transformer blocks
         total_aux_loss = torch.tensor(0.0, device=x.device, dtype=x.dtype)
         has_moe = False
@@ -658,12 +723,14 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
                     x,
                     None,
                     False,
+                    rope_cos_sin,
                 )
             else:
                 x, layer_aux_loss, layer_present = block(
                     x,
                     past_key_values=past_key_values[i] if past_key_values else None,
                     use_cache=use_cache,
+                    rope_cos_sin=rope_cos_sin,
                 )
             if layer_aux_loss is not None:
                 total_aux_loss = total_aux_loss + layer_aux_loss
@@ -676,51 +743,78 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
         else:
             present_key_values = None
 
-        # Final norm + project to vocabulary
+        # Final norm + LM head / chunked loss
         x = self.ln_f(x)
-        logits = self.lm_head(x)
-        if getattr(self.config, "debug_nan_checks", False):
-            validate_finite_tensor(logits, "Logits Output")
+        want_logits = True if return_logits is None else bool(return_logits)
+        debug_nan = bool(getattr(self.config, "debug_nan_checks", False))
+        use_chunked_ce = (labels is not None) and (not want_logits) and (not debug_nan)
 
-        # Compute loss if labels provided (decoupling pure CE loss from MoE aux_loss & z_loss)
         loss = None
         ce_loss_val: Optional[torch.Tensor] = None
-        if labels is not None:
-            shift_logits = logits[..., :-1, :].contiguous()
-            shift_labels = labels[..., 1:].contiguous()
-            loss_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
-            flat_logits = shift_logits.view(-1, shift_logits.size(-1)).to(loss_dtype)
-            flat_labels = shift_labels.view(-1)
+        logits: Optional[torch.Tensor] = None
 
-            # Safe sum / clamp(min=1) avoids 0/0 -> NaN on all-(-100) micro-batches with zero GPU sync
-            nll_sum = F.cross_entropy(flat_logits, flat_labels, ignore_index=-100, reduction="sum")
-            valid_tokens = (flat_labels != -100).sum()
-            safe_denom = valid_tokens.clamp(min=1).to(loss_dtype)
-            ce_loss_up = nll_sum / safe_denom
-
+        if use_chunked_ce:
+            assert labels is not None
+            loss_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
             z_loss_coef = float(getattr(self.config, "z_loss_coef", 0.0))
-            if z_loss_coef > 0.0:
-                log_z = torch.logsumexp(flat_logits, dim=-1)
-                active_mask = (flat_labels != -100).to(loss_dtype)
-                z_loss_up = z_loss_coef * ((log_z.pow(2) * active_mask).sum() / safe_denom)
-            else:
-                z_loss_up = ce_loss_up * 0.0
-
-            ce_loss_val = ce_loss_up.to(logits.dtype) if logits.dtype == torch.float64 else ce_loss_up
-            total_loss = ce_loss_up + z_loss_up
-            if has_moe:
-                total_loss = total_loss + total_aux_loss.to(loss_dtype)
-            loss = total_loss if logits.dtype == torch.float64 else total_loss.to(torch.float32)
+            ce_plus_z, ce_loss_up, z_loss_up, nll_sum, valid_tokens = chunked_linear_cross_entropy(
+                x,
+                self.lm_head.weight,
+                labels,
+                z_loss_coef=z_loss_coef,
+            )
+            ce_loss_val = ce_loss_up
+            total_loss = ce_plus_z + total_aux_loss.to(loss_dtype) if has_moe else ce_plus_z
+            loss = total_loss if x.dtype == torch.float64 else total_loss.to(torch.float32)
 
             self._last_loss_breakdown = {
-                "ce_loss": ce_loss_up.detach(),
-                "nll_sum": nll_sum.detach(),
-                "valid_tokens": valid_tokens.detach(),
+                "ce_loss": ce_loss_up,
+                "nll_sum": nll_sum,
+                "valid_tokens": valid_tokens,
                 "aux_loss": total_aux_loss.detach(),
-                "z_loss": z_loss_up.detach(),
+                "z_loss": z_loss_up,
             }
         else:
-            self._last_loss_breakdown = None
+            logits = self.lm_head(x)
+            if debug_nan:
+                validate_finite_tensor(logits, "Logits Output")
+
+            if labels is not None:
+                shift_logits = logits[..., :-1, :]
+                shift_labels = labels[..., 1:]
+                loss_dtype = torch.float64 if logits.dtype == torch.float64 else torch.float32
+                flat_logits = shift_logits.reshape(-1, shift_logits.size(-1)).to(loss_dtype)
+                flat_labels = shift_labels.reshape(-1)
+
+                # Safe sum / clamp(min=1) avoids 0/0 -> NaN on all-(-100) micro-batches with zero GPU sync
+                nll_sum = F.cross_entropy(flat_logits, flat_labels, ignore_index=-100, reduction="sum")
+                valid_tokens = (flat_labels != -100).sum()
+                safe_denom = valid_tokens.clamp(min=1).to(loss_dtype)
+                ce_loss_up = nll_sum / safe_denom
+
+                z_loss_coef = float(getattr(self.config, "z_loss_coef", 0.0))
+                if z_loss_coef > 0.0:
+                    log_z = torch.logsumexp(flat_logits, dim=-1)
+                    active_mask = (flat_labels != -100).to(loss_dtype)
+                    z_loss_up = z_loss_coef * ((log_z.pow(2) * active_mask).sum() / safe_denom)
+                else:
+                    z_loss_up = ce_loss_up * 0.0
+
+                ce_loss_val = ce_loss_up.to(logits.dtype) if logits.dtype == torch.float64 else ce_loss_up
+                total_loss = ce_loss_up + z_loss_up
+                if has_moe:
+                    total_loss = total_loss + total_aux_loss.to(loss_dtype)
+                loss = total_loss if logits.dtype == torch.float64 else total_loss.to(torch.float32)
+
+                self._last_loss_breakdown = {
+                    "ce_loss": ce_loss_up.detach(),
+                    "nll_sum": nll_sum.detach(),
+                    "valid_tokens": valid_tokens.detach(),
+                    "aux_loss": total_aux_loss.detach(),
+                    "z_loss": z_loss_up.detach(),
+                }
+            else:
+                self._last_loss_breakdown = None
 
         # Return format
         if not return_dict:

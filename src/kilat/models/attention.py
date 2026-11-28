@@ -192,7 +192,9 @@ class KilatAttention(nn.Module):
         x: torch.Tensor,
         past_key_values: Optional[Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]] = None,
         use_cache: bool = False,
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, LayerHybridCache]]:
+        _ = rope_cos_sin
         B, N, _ = x.shape
         Dh = self.head_dim
 
@@ -381,6 +383,7 @@ class KilatAttentionRoPE(KilatAttention):
         t: torch.Tensor,
         seq_offset: int,
         rope_dim: int,
+        cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> torch.Tensor:
         return apply_rope_to_tokens(
             t=t,
@@ -389,6 +392,7 @@ class KilatAttentionRoPE(KilatAttention):
             rope_base=self.rope_base,
             yarn_scale=self.yarn_scale,
             yarn_base_seq_len=self.yarn_base_seq_len,
+            cos_sin=cos_sin,
         )
 
     def forward(  # type: ignore[override]
@@ -396,6 +400,7 @@ class KilatAttentionRoPE(KilatAttention):
         x: torch.Tensor,
         past_key_values: Optional[Tuple[Any, ...]] = None,
         use_cache: bool = False,
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Union[torch.Tensor, Tuple[torch.Tensor, LayerHybridCache]]:
         B, N, _ = x.shape
         Dh = self.head_dim
@@ -456,11 +461,26 @@ class KilatAttentionRoPE(KilatAttention):
             k_rope_raw_new = self.k_rope_proj(x)  # (B, N, Rd)
 
             # Rotate ONLY the new tokens at positions [past_seq_len .. past_seq_len + N - 1]
-            Q_rope_rotated = self._apply_rope_to_tensor(Q_rope, past_seq_len, Rd)
+            # Reuse model-level RoPECache (cos, sin) when provided, else compute once for both Q and K.
+            step_cos_sin = rope_cos_sin
+            if step_cos_sin is None:
+                scale = self.yarn_scale if self.yarn_scale is not None else 1.0
+                step_cos_sin = build_rope_cache(
+                    seq_len=N,
+                    rope_dim=Rd,
+                    device=Q_rope.device,
+                    dtype=Q_rope.dtype,
+                    base=self.rope_base,
+                    offset=past_seq_len,
+                    scale=scale,
+                    original_max_position_embeddings=self.yarn_base_seq_len,
+                )
+            Q_rope_rotated = self._apply_rope_to_tensor(Q_rope, past_seq_len, Rd, cos_sin=step_cos_sin)
             k_rope_new_rotated = self._apply_rope_to_tensor(
                 k_rope_raw_new.unsqueeze(1),
                 past_seq_len,
                 Rd,
+                cos_sin=step_cos_sin,
             ).squeeze(1)
 
             if has_cache and past_latent_kv is not None and past_latent_kv.shape[1] > 0:
@@ -483,9 +503,9 @@ class KilatAttentionRoPE(KilatAttention):
                 new_rope_k = k_rope_rotated_shared.clone()
 
             kv_len = kv_latent_combined.shape[1]
-            K_rope_rotated = k_rope_rotated_shared.unsqueeze(1).expand(B, Hr, kv_len, Rd)
             scale = math.sqrt(Dh + Rd) * getattr(self, "yarn_attn_factor", 1.0)
             if not self.training and N == 1 and kv_len > 1:
+                K_rope_rotated = k_rope_rotated_shared.unsqueeze(1).expand(B, Hr, kv_len, Rd)
                 out_recall = absorbed_recall_decode(
                     Q_sem,
                     kv_latent_combined,
@@ -499,12 +519,13 @@ class KilatAttentionRoPE(KilatAttention):
                 kv_full = self.kv_b_proj(kv_latent_combined)
                 KV_rec = kv_full.view(B, kv_len, 2, Hr, Dh).permute(2, 0, 3, 1, 4)
                 K_sem, V_rec = KV_rec[0], KV_rec[1]
+                # Pass shared 1-head K_rope (B, 1, kv_len, Rd) for zero-expand Triton FlashMLA
                 out_recall = fused_recall_attention(
                     Q_sem,
                     K_sem,
                     V_rec,
                     q_rope=Q_rope_rotated,
-                    k_rope=K_rope_rotated,
+                    k_rope=k_rope_rotated_shared.unsqueeze(1),
                     scale=scale,
                     past_seq_len=past_seq_len,
                     dropout_p=self.attn_drop if self.training else 0.0,
