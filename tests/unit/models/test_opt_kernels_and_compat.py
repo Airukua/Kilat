@@ -306,3 +306,66 @@ def test_cuda_triton_chunked_decay_flash_mla_and_swiglu_parity():
                 assert g_in.grad is not None and u_in.grad is not None
                 assert F.cosine_similarity(g_in.grad.flatten().float().unsqueeze(0), g_ref.grad.flatten().unsqueeze(0)).item() > 0.999
                 assert F.cosine_similarity(u_in.grad.flatten().float().unsqueeze(0), u_ref.grad.flatten().unsqueeze(0)).item() > 0.999
+
+        with Given("CUDA FP32 hidden & weight under autocast(bf16) with odd vocab V=137 for aligned in-place Triton ChunkedCE"):
+            torch.manual_seed(123)
+            B_c, N_c, D_c, V_c = 2, 33, 64, 137
+            h_f32 = torch.randn(B_c, N_c, D_c, device=dev, dtype=torch.float32, requires_grad=True)
+            w_f32 = (torch.randn(V_c, D_c, device=dev, dtype=torch.float32) * 0.05).detach().requires_grad_(True)
+            y_c = torch.randint(0, V_c, (B_c, N_c), device=dev, dtype=torch.long)
+            y_c[:, :4] = -100
+
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                l_tri, ce_tri, z_tri, _, valid_tri = chunked_linear_cross_entropy(
+                    h_f32, w_f32, y_c, z_loss_coef=1e-3, chunk_size=19
+                )
+            l_tri.backward()
+
+            h_ref = h_f32.detach().bfloat16().requires_grad_(True)
+            w_ref = w_f32.detach().bfloat16().requires_grad_(True)
+            logits_ref = F.linear(h_ref[:, :-1, :], w_ref).reshape(-1, V_c).float()
+            y_ref = y_c[:, 1:].reshape(-1)
+            valid_ref = (y_ref != -100).sum().clamp(min=1).float()
+            nll_ref = F.cross_entropy(logits_ref, y_ref, ignore_index=-100, reduction="sum") / valid_ref
+            z_ref = 1e-3 * ((torch.logsumexp(logits_ref, dim=-1).pow(2) * (y_ref != -100).float()).sum() / valid_ref)
+            (nll_ref + z_ref).backward()
+
+            with Then("Triton aligned in-place ChunkedCE matches FP32 CE+z_loss and handles empty targets"):
+                assert abs(l_tri.item() - (nll_ref + z_ref).item()) < 5e-3
+                assert abs(ce_tri.item() - nll_ref.item()) < 5e-3
+                assert abs(z_tri.item() - z_ref.item()) < 5e-3
+                assert int(valid_tri.item()) == int((y_ref != -100).sum().item())
+                assert h_f32.grad is not None and h_f32.grad.dtype == torch.float32
+                assert w_f32.grad is not None and w_f32.grad.dtype == torch.float32
+                assert F.cosine_similarity(h_f32.grad.flatten().unsqueeze(0), h_ref.grad.flatten().float().unsqueeze(0)).item() > 0.999
+                assert F.cosine_similarity(w_f32.grad.flatten().unsqueeze(0), w_ref.grad.flatten().float().unsqueeze(0)).item() > 0.999
+
+            h_em = torch.randn(2, 16, D_c, device=dev, dtype=torch.float32, requires_grad=True)
+            w_em = torch.randn(V_c, D_c, device=dev, dtype=torch.float32, requires_grad=True)
+            y_em = torch.full((2, 16), -100, device=dev, dtype=torch.long)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                l_em, ce_em, z_em, _, valid_em = chunked_linear_cross_entropy(
+                    h_em, w_em, y_em, z_loss_coef=1e-3, chunk_size=16
+                )
+            l_em.backward()
+            assert torch.isfinite(l_em) and l_em.item() == 0.0 and int(valid_em.item()) == 0
+            assert ce_em.item() == 0.0 and z_em.item() == 0.0
+            assert h_em.grad is not None and torch.isfinite(h_em.grad).all() and h_em.grad.abs().max().item() == 0.0
+            assert w_em.grad is not None and torch.isfinite(w_em.grad).all() and w_em.grad.abs().max().item() == 0.0
+
+        with Given("CUDA FP32 input to DeepSeekMoE under autocast(bf16)"):
+            torch.manual_seed(55)
+            moe = DeepSeekMoE(
+                dim=64,
+                num_routed_experts=4,
+                num_shared_experts=1,
+                active_experts=2,
+                router_balance_mode="bias_free",
+            ).to(dev)
+            x_m = torch.randn(2, 16, 64, device=dev, dtype=torch.float32, requires_grad=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                y_m, aux_m = moe(x_m)
+            (y_m.float().sum() + aux_m.float()).backward()
+            with Then("DeepSeekMoE runs routed dispatch in BF16 and produces finite gradients"):
+                assert y_m.dtype == torch.bfloat16
+                assert x_m.grad is not None and torch.isfinite(x_m.grad).all()

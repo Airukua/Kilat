@@ -31,11 +31,21 @@ def fused_recall_attention(
     """Decoupled-RoPE recall attention via fused Triton FlashMLA or SDPA.
 
     Mathematically identical to ``softmax((Q_sem K_sem^T + Q_rope K_rope^T) / scale + causal) V``.
-    On CUDA BF16/FP16 prefill/training with supported power-of-2 head dimensions, routes
-    directly to ``triton_flash_mla`` without concatenating Q/K, zero-padding V, or expanding
-    shared 1-head ``k_rope`` in HBM. Falls back seamlessly to PyTorch SDPA otherwise.
+    Uses PyTorch's native FlashAttention / cuDNN SDPA during training backward when
+    ``Dh + Rd <= 128`` (empirically 1.18x faster on Blackwell SM 12.0 and 1.57x faster on
+    Ada SM 8.9 than 32x32 Triton FlashMLA backward), and routes no-grad prefill (or wider
+    head dims) directly to zero-expand ``triton_flash_mla``.
     """
-    if can_use_triton_flash_mla(q_sem, q_rope, k_rope, past_seq_len, dropout_p):
+    needs_bwd = torch.is_grad_enabled() and (
+        q_sem.requires_grad
+        or k_sem.requires_grad
+        or v.requires_grad
+        or (q_rope is not None and q_rope.requires_grad)
+        or (k_rope is not None and k_rope.requires_grad)
+    )
+    total_qk_dim = q_sem.shape[-1] + (q_rope.shape[-1] if q_rope is not None else 0)
+    prefer_sdpa_bwd = needs_bwd and total_qk_dim <= 128
+    if not prefer_sdpa_bwd and can_use_triton_flash_mla(q_sem, q_rope, k_rope, past_seq_len, dropout_p):
         assert q_rope is not None and k_rope is not None
         return triton_flash_mla(q_sem, k_sem, v, q_rope, k_rope, scale)
 

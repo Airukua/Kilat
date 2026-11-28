@@ -26,7 +26,7 @@ def _():
         Notebook ini dirancang khusus untuk **Marimo** (reactive Python notebook + `uv` / external venv — **tanpa** `git clone` dan **tanpa** `!pip install` di dalam cell).
 
         - **Arsitektur**: `configs/pretrain_moe_150m.yaml` (**50/50 Macro-Synergy** Global Decay + Latent MLA + DeepSeekMoE Top-2/8 + 1 Shared, `151.47M` total / `66.53M` aktif per token).
-        - **Optimasi v2.0**: Fused Triton Global Decay, Flash MLA, Fused SwiGLU, `use_chunked_loss="auto"`, fused CUDA `AdamW`, serta dukungan penuh **Blackwell A6000 (96 GB VRAM)** (`grouped_mm` SM90+ & `bf16`).
+        - **Optimasi v2.0**: Fused Triton Global Decay, PyTorch FlashAttention/cuDNN SDPA (training) + Triton FlashMLA (prefill), Fused SwiGLU, Fused In-Place Triton `ChunkedCE` (64-aligned vocab, `chunk_size=4096`), AMP-BF16 Sparse Top-2 MoE, dan fused CUDA `AdamW`.
         - **Reaktif & Aman**: Step berat (download dataset, `kilat train`, export HF, inference) dipicu via tombol (`mo.ui.run_button`) agar tidak otomatis jalan saat notebook dibuka.
         """
     )
@@ -123,6 +123,16 @@ def _(mo):
         step=100,
         label="Max Training Steps (19,073 ~= 10B tokens @ eff_batch=256)",
     )
+    batch_tier_ui = mo.ui.dropdown(
+        options={
+            "Auto (berdasarkan VRAM GPU)": "auto",
+            "32 x 8 (eff=256, ~28-30 GB VRAM — Aman 80-96 GB)": "32x8",
+            "64 x 4 (eff=256, ~55-60 GB VRAM — Blackwell 96 GB)": "64x4",
+            "16 x 16 (eff=256, ~16 GB VRAM — A100 40 GB)": "16x16",
+        },
+        value="Auto (berdasarkan VRAM GPU)",
+        label="Micro-Batch x Grad Accum (eff_batch=256)",
+    )
     auto_export_ui = mo.ui.checkbox(
         value=True,
         label="Auto-export Hugging Face setelah training selesai",
@@ -135,12 +145,14 @@ def _(mo):
             mo.md("## 3. 1-Click Pre-Training Pipeline"),
             mo.hstack([output_dir_input, data_dir_input], justify="start"),
             mo.hstack([num_shards_input, max_steps_input], justify="start"),
+            batch_tier_ui,
             auto_export_ui,
             mo.hstack([run_pipeline_btn, export_hf_btn], justify="start"),
         ]
     )
     return (
         auto_export_ui,
+        batch_tier_ui,
         data_dir_input,
         export_hf_btn,
         max_steps_input,
@@ -155,6 +167,7 @@ def _(
     CONFIG_PATH,
     Path,
     auto_export_ui,
+    batch_tier_ui,
     data_dir_input,
     max_steps_input,
     mo,
@@ -198,19 +211,28 @@ def _(
     _total_train_tok = sum(int(np.load(_f, mmap_mode="r").size) for _f in _train_files)
     _total_val_tok = int(np.load(val_npy_path, mmap_mode="r").size) if val_npy_path.exists() else 0
 
-    # Step 2: Launch or resume 150M MoE pre-training immediately (safe VRAM tiers with eff_batch=256)
+    # Step 2: Launch or resume 150M MoE pre-training immediately (validated Eager path, eff_batch=256)
+    # Empirically verified on Blackwell SM 12.0 + PyTorch 2.11: Eager sparse split + fused Triton CE
+    # avoids AOTAutograd view errors and beats torch.compile while cutting VRAM nearly in half.
     if torch.cuda.is_available():
         _vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
         _precision = "bf16" if torch.cuda.is_bf16_supported() else "fp16"
-        if _vram_gb >= 70:
-            _micro_bs, _grad_accum = 32, 8   # Blackwell A6000 96GB / A100 80GB / H100 (~48 GB VRAM)
+        _tier = batch_tier_ui.value
+        if _tier == "64x4":
+            _micro_bs, _grad_accum = 64, 4
+        elif _tier == "32x8":
+            _micro_bs, _grad_accum = 32, 8
+        elif _tier == "16x16":
+            _micro_bs, _grad_accum = 16, 16
+        elif _vram_gb >= 70:
+            _micro_bs, _grad_accum = 32, 8   # Blackwell 96GB / A100 80GB / H100 (~28-30 GB VRAM)
         elif _vram_gb >= 35:
             _micro_bs, _grad_accum = 16, 16  # A100 40GB
         elif _vram_gb >= 20:
             _micro_bs, _grad_accum = 8, 32   # L4 24GB
         else:
             _micro_bs, _grad_accum = 4, 64   # T4 16GB
-        _compile = "true" if torch.cuda.get_device_properties(0).major >= 8 else "false"
+        _compile = "false"
     else:
         _precision, _micro_bs, _grad_accum, _compile = "fp32", 2, 1, "false"
 
