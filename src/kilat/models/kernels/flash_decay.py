@@ -234,9 +234,9 @@ if HAS_TRITON:
         t_mask = t_offs < N
 
         lam = tl.load(lam_ptr + h_idx).to(tl.float32)
-        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9)
+        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9).to(tl.float32)
         dist = (CHUNK - 1) - offs_j
-        w = tl.where(dist == 0, 1.0, tl.exp(safe_log_lam * dist.to(tl.float32)))
+        w = tl.where(dist == 0, 1.0, tl.exp(safe_log_lam * dist.to(tl.float32))).to(tl.float32)
 
         v_ptrs = (
             v_ptr
@@ -281,8 +281,8 @@ if HAS_TRITON:
         d_mask = offs_d < D
 
         lam = tl.load(lam_ptr + h_idx).to(tl.float32)
-        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9)
-        lam_c = tl.exp(safe_log_lam * float(CHUNK))
+        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9).to(tl.float32)
+        lam_c = tl.exp(safe_log_lam * tl.full((), CHUNK, dtype=tl.float32)).to(tl.float32)
 
         e_base = chunk_end_ptr + b_idx * stride_eb + h_idx * stride_eh
         c_base = carry_ptr + b_idx * stride_eb + h_idx * stride_eh
@@ -291,7 +291,7 @@ if HAS_TRITON:
         for m in range(0, M):
             tl.store(c_base + m * stride_em + offs_d * stride_ed, carry, mask=d_mask)
             e_m = tl.load(e_base + m * stride_em + offs_d * stride_ed, mask=d_mask, other=0.0).to(tl.float32)
-            carry = lam_c * carry + e_m
+            carry = (lam_c * carry + e_m).to(tl.float32)
 
     @triton.jit
     def _chunk_fwd_output_kernel(
@@ -334,14 +334,14 @@ if HAS_TRITON:
         t_mask = t_offs < N
 
         lam = tl.load(lam_ptr + h_idx).to(tl.float32)
-        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9)
+        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9).to(tl.float32)
 
         dist = offs_i[:, None] - offs_i[None, :]
         L = tl.where(
             dist == 0,
             1.0,
             tl.where(dist > 0, tl.exp(safe_log_lam * dist.to(tl.float32)), 0.0),
-        )
+        ).to(tl.float32)
 
         v_ptrs = (
             v_ptr
@@ -415,8 +415,8 @@ if HAS_TRITON:
         t_mask = t_offs < N
 
         lam = tl.load(lam_ptr + h_idx).to(tl.float32)
-        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9)
-        w = tl.where(offs_i == 0, 1.0, tl.exp(safe_log_lam * offs_i.to(tl.float32)))
+        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9).to(tl.float32)
+        w = tl.where(offs_i == 0, 1.0, tl.exp(safe_log_lam * offs_i.to(tl.float32))).to(tl.float32)
 
         g_ptrs = (
             g_ptr
@@ -463,8 +463,8 @@ if HAS_TRITON:
         d_mask = offs_d < D
 
         lam = tl.load(lam_ptr + h_idx).to(tl.float32)
-        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9)
-        lam_c = tl.exp(safe_log_lam * float(CHUNK))
+        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9).to(tl.float32)
+        lam_c = tl.exp(safe_log_lam * tl.full((), CHUNK, dtype=tl.float32)).to(tl.float32)
 
         e_base = rev_end_ptr + b_idx * stride_eb + h_idx * stride_eh
         c_base = rev_carry_ptr + b_idx * stride_eb + h_idx * stride_eh
@@ -474,7 +474,7 @@ if HAS_TRITON:
             m = M - 1 - step
             tl.store(c_base + m * stride_em + offs_d * stride_ed, carry, mask=d_mask)
             r_m = tl.load(e_base + m * stride_em + offs_d * stride_ed, mask=d_mask, other=0.0).to(tl.float32)
-            carry = lam_c * carry + r_m
+            carry = (lam_c * carry + r_m).to(tl.float32)
 
     @triton.jit
     def _chunk_bwd_output_kernel(
@@ -526,14 +526,14 @@ if HAS_TRITON:
         t_mask = t_offs < N
 
         lam = tl.load(lam_ptr + h_idx).to(tl.float32)
-        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9)
+        safe_log_lam = tl.where(lam > 0.0, tl.log(tl.maximum(lam, 1e-38)), -1e9).to(tl.float32)
 
         dist = offs_i[None, :] - offs_i[:, None]
         U = tl.where(
             dist == 0,
             1.0,
             tl.where(dist > 0, tl.exp(safe_log_lam * dist.to(tl.float32)), 0.0),
-        )
+        ).to(tl.float32)
 
         g_ptrs = (
             g_ptr
