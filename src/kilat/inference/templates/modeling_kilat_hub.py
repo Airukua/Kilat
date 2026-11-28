@@ -26,6 +26,17 @@ from transformers.modeling_outputs import BaseModelOutputWithPast, CausalLMOutpu
 
 from .configuration_kilat import KilatConfig
 
+_BASE_OUTPUT_CACHE_KEY = (
+    "cache"
+    if "cache" in getattr(BaseModelOutputWithPast, "__dataclass_fields__", {})
+    else "past_key_values"
+)
+_CAUSAL_LM_CACHE_KEY = (
+    "cache"
+    if "cache" in getattr(CausalLMOutputWithPast, "__dataclass_fields__", {})
+    else "past_key_values"
+)
+
 try:
     import triton
     import triton.language as tl
@@ -937,6 +948,8 @@ class KilatModel(KilatPreTrainedModel):
         return_dict: Optional[bool] = None,
         **kwargs: Any,
     ) -> Union[Tuple[torch.Tensor, ...], BaseModelOutputWithPast]:
+        if past_key_values is None and "cache" in kwargs:
+            past_key_values = kwargs.pop("cache")
         use_cache = use_cache if use_cache is not None else self.config.use_cache
         return_dict = return_dict if return_dict is not None else self.config.return_dict
 
@@ -978,8 +991,8 @@ class KilatModel(KilatPreTrainedModel):
 
         return BaseModelOutputWithPast(
             last_hidden_state=x,
-            past_key_values=tuple(present_key_values) if use_cache else None,
             hidden_states=hidden_states,
+            **{_BASE_OUTPUT_CACHE_KEY: tuple(present_key_values) if use_cache else None},
         )
 
 
@@ -1044,12 +1057,14 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
         **kwargs: Any,
     ) -> Dict[str, Any]:
         use_cache = kwargs.get("use_cache", getattr(self.config, "use_cache", False))
+        if past_key_values is None and "cache" in kwargs:
+            past_key_values = kwargs.get("cache")
         valid_cache = past_key_values if isinstance(past_key_values, (tuple, list)) else None
         if valid_cache is not None:
             input_ids = input_ids[:, -1:]
         return {
             "input_ids": input_ids,
-            "past_key_values": valid_cache,
+            _CAUSAL_LM_CACHE_KEY: valid_cache,
             "use_cache": use_cache,
             "attention_mask": attention_mask,
         }
@@ -1079,6 +1094,8 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
         return_dict: Optional[bool] = None,
         **kwargs: Any,
     ) -> Union[Tuple[torch.Tensor, ...], CausalLMOutputWithPast]:
+        if past_key_values is None and "cache" in kwargs:
+            past_key_values = kwargs.pop("cache")
         use_cache = use_cache if use_cache is not None else self.config.use_cache
         return_dict = return_dict if return_dict is not None else self.config.return_dict
 
@@ -1148,6 +1165,6 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
         return CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=tuple(present_key_values) if use_cache else None,
             hidden_states=hidden_states,
+            **{_CAUSAL_LM_CACHE_KEY: tuple(present_key_values) if use_cache else None},
         )

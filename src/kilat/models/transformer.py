@@ -53,6 +53,11 @@ except Exception as _register_exc:  # already registered or transformers too old
     logger.debug("Skipping AutoConfig registration for kilat_transformer: %s", _register_exc)
 
 KilatModelOutput = CausalLMOutputWithPast
+_CAUSAL_LM_CACHE_KEY = (
+    "cache"
+    if "cache" in getattr(CausalLMOutputWithPast, "__dataclass_fields__", {})
+    else "past_key_values"
+)
 
 
 class KilatPreTrainedModel(BasePreTrainedModel):
@@ -672,6 +677,8 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
         Union[Tuple, CausalLMOutputWithPast]
             Model output with loss, logits, and past_key_values if use_cache=True.
         """
+        if past_key_values is None and "cache" in kwargs:
+            past_key_values = kwargs.pop("cache")
         return_dict = return_dict if return_dict is not None else self.config.return_dict
         use_cache = use_cache if use_cache is not None else self.config.use_cache
         if self.training and self.is_gradient_checkpointing and use_cache:
@@ -828,9 +835,9 @@ class KilatTransformer(KilatPreTrainedModel, GenerationMixin):
         out_obj = CausalLMOutputWithPast(
             loss=loss,
             logits=logits,
-            past_key_values=present_key_values,
             hidden_states=None,
             attentions=None,
+            **{_CAUSAL_LM_CACHE_KEY: present_key_values},
         )
         out_obj.ce_loss = ce_loss_val.detach() if ce_loss_val is not None else None  # type: ignore[attr-defined]
         out_obj.aux_loss = total_aux_loss.detach() if has_moe else None  # type: ignore[attr-defined]
