@@ -278,7 +278,7 @@ def _(
         "--set", f"training.resume_from_checkpoint={_resume_flag}",
     ]
     if _decay_steps is not None:
-        _cmd.extend(["--set", f"training.scheduler_kwargs.num_decay_steps={_decay_steps}"])
+        _cmd.extend(["--set", f'training.scheduler_kwargs={{"num_decay_steps": {_decay_steps}}}'])
     subprocess.run(_cmd, check=True, env=_env)
 
     _export_note = ""
