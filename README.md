@@ -43,8 +43,48 @@ Most existing LLM frameworks assume you have a cluster of 8x H100 GPUs. Trying t
 | **KV-Cache Size ($N=2048$)** | $1,024\text{ KB}$ | **$160\text{ KB}$** | 🚀 **$6.4\times$ less VRAM** |
 | **KV-Cache Size ($N=8192$)** | $4,096\text{ KB}$ | **$640\text{ KB}$** | 🚀 **$6.4\times$ less VRAM** |
 | **Prefill Throughput ($N=512$)** | $269,000\text{ tok/s}$ | **$423,808\text{ tok/s}$** | ⚡ **$+59\%$ faster prefill** |
-| **Associative Recall (MQAR)** | Stagnates | **$96.09\%$** | 🎯 **High retrieval accuracy** |
-| **Peak VRAM ($N=4096$)** | ❌ OOM | ✅ **Pass (No OOM)** | Run long context on consumer GPUs |
+| **Associative Recall (MQAR)** | Stagnates | **$99.76\%$** | 🎯 **High retrieval accuracy** |
+| **Peak VRAM ($N=4096$, T4 15GB)** | ❌ OOM (LLaMA-3) | ✅ **4.10–4.75 GB** | Run long context on consumer GPUs |
+
+---
+
+## 📊 Real-World Training Benchmark: Kilat v2.0 vs Hugging Face (Tesla T4 15.6 GB)
+
+Measured end-to-end (**forward + backward + fused AdamW step**) on a free **Google Colab Tesla T4 (15.6 GB)** with PyTorch `2.14.1+cu130` and Triton `3.8.0` using our reproducible benchmark notebook ([`notebooks/kilat_vs_hf_benchmark_colab.ipynb`](notebooks/kilat_vs_hf_benchmark_colab.ipynb)):
+
+<p align="center">
+  <img src="images/kilat_vs_hf_benchmark.png" alt="Kilat v2.0 vs Hugging Face Training Benchmark on Tesla T4" width="820" />
+</p>
+
+### 1. Architecture Comparison (`B=2, N=2048`, Same Precision & Fused AdamW)
+| Architecture | Params | Throughput | Step Time | Peak VRAM | vs HF LLaMA-3 |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **HF LLaMA-3** (`LlamaForCausalLM`, SDPA) | 114.1M | 2,422.5 tok/s | 1,690.8 ms | 11.70 GB | Baseline |
+| **HF Qwen2** (`Qwen2ForCausalLM`, SDPA) | 114.1M | 2,305.3 tok/s | 1,776.8 ms | 11.70 GB | 0.95× speed, same VRAM |
+| **HF Mistral** (`MistralForCausalLM`, SWA) | 114.1M | 2,200.4 tok/s | 1,861.5 ms | 11.71 GB | 0.91× speed, same VRAM |
+| **HF GPT-2** (`GPT2LMHeadModel`, Classic) | 127M | — | — | ❌ **OOM** | Out of Memory on 15.6 GB |
+| **HF Mixtral** (`MixtralForCausalLM`, 2/8 MoE) | 137.3M | 4,316.9 tok/s | 948.8 ms | 9.67 GB | 1.78× speed, -17% VRAM |
+| **Kilat v2.0 Dense** (Macro-Synergy + Chunked CE) | 114.0M | 1,913.1 tok/s | 2,141.1 ms | **4.11 GB** | 🔥 **2.85× less VRAM (-64.9%)** |
+| **Kilat v2.0 MoE** (151M, 2/8 + 1 Shared) | **151.5M** | **3,198.2 tok/s** | **1,280.7 ms** | **4.75 GB** | 🚀 **+32% faster & 2.46× less VRAM (-59.4%)** |
+
+### 2. End-to-End Trainer Comparison (`N=2048, B=2`)
+| Training Stack | Throughput | Step Time | Peak VRAM | Key Takeaway |
+| :--- | :---: | :---: | :---: | :--- |
+| **HF `Trainer`** (LLaMA-3, `adamw_torch`) | 2,031.6 tok/s | 2,016.2 ms | 11.29 GB | Standard HF baseline |
+| **HF `Trainer`** (LLaMA-3, `adamw_torch_fused`) | 2,053.1 tok/s | 1,995.0 ms | 11.29 GB | Same high VRAM |
+| **HF `Trainer`** (LLaMA-3, `fused + grad_ckpt`) | 1,627.7 tok/s | 2,516.4 ms | 4.12 GB | Low VRAM, heavy speed penalty |
+| **HF `Trainer`** (Mixtral MoE, `adamw_fused`) | 4,083.5 tok/s | 1,003.1 ms | 9.26 GB | Fast, ~2× higher VRAM than Kilat |
+| **Kilat `KilatTrainer`** (150M MoE, v2.0 default) | **3,161.5 tok/s** | **1,295.6 ms** | **4.74 GB** | ⚡ **1.94× faster than HF+GradCkpt at ~same VRAM** |
+
+### 3. Long-Context Memory Scaling (`B=1, N=512 → 4096`)
+| Model | `N = 512` | `N = 1024` | `N = 2048` | `N = 4096` | `N = 4096` Throughput |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **HF LLaMA-3 (114M)** | 2.44 GB | 3.55 GB | 6.67 GB | ❌ **OOM** | — |
+| **HF Mixtral MoE (137M)** | 2.49 GB | 3.43 GB | 5.70 GB | 12.09 GB | 3,109.6 tok/s |
+| **Kilat v2.0 Dense (114M)** | 2.42 GB | 2.84 GB | 3.29 GB | **4.10 GB** | 1,366.9 tok/s |
+| **Kilat v2.0 MoE (151M)** | 2.80 GB | 3.32 GB | 3.81 GB | **4.75 GB** | **2,416.4 tok/s** |
+
+> **Why Kilat stays under 5 GB even at `N=4096`**: Kilat combines single-pass **Chunked Linear Cross-Entropy** (`use_chunked_loss="auto"`), $O(1)$-state **Triton Chunked Global Decay**, and compressed **Latent MLA**, cutting peak training VRAM by **2.0×–2.85×** vs Hugging Face models without even enabling gradient checkpointing.
 
 ---
 
@@ -129,6 +169,7 @@ You don't need any local GPU setup to get started. Open and run our end-to-end n
 | **2. General Pre-Training** | Pre-train dense and hybrid sub-quadratic models, run 6-Gate Assurance, and export to Hugging Face Hub. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/kilat_general_pretraining_colab.ipynb) |
 | **3. PEFT LoRA Fine-Tuning** | Adapt Kilat with Low-Rank Adaptation (`peft`), verify `PeftModel` across Gates `G0`–`G6`, and merge weights via `merge_and_unload()`. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/kilat_peft_lora_example.ipynb) |
 | **4. SFT Alignment** | Supervised fine-tuning with `-100` prompt loss masking and non-reentrant activation checkpointing. | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/kilat_sft_colab.ipynb) |
+| **5. Kilat vs HF Benchmark** | Fair GPU benchmark comparing Kilat v2.0 vs HF LLaMA-3, Qwen2, Mistral, GPT-2, and Mixtral MoE (Colab & [Marimo/molab](notebooks/kilat_vs_hf_benchmark_marimo.py)). | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/kilat_vs_hf_benchmark_colab.ipynb) |
 
 ---
 
