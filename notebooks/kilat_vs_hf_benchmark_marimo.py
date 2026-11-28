@@ -257,6 +257,36 @@ def _(
             ),
         }
 
+    def _estimate_gpu_peak_tflops(gpu_name: str, use_bf16: bool) -> float | None:
+        _n = gpu_name.upper()
+        if "RTX PRO 6000" in _n or "5090" in _n:
+            return 503.8  # GB202 dense BF16/FP16 Tensor Core (FP32 accumulate)
+        if "B200" in _n:
+            return 2250.0
+        if "H100" in _n or "H200" in _n:
+            return 989.0
+        if "A100" in _n:
+            return 312.0
+        if "L40" in _n:
+            return 181.0
+        if "L4" in _n:
+            return 121.0
+        if "T4" in _n:
+            return 65.0
+        return None
+
+    def _active_params_count(model) -> int:
+        total = sum(p.numel() for p in model.parameters())
+        inactive = 0
+        for mod in model.modules():
+            if hasattr(mod, "routed_experts") and hasattr(mod, "total_routed_experts"):
+                per_exp = sum(p.numel() for p in mod.routed_experts.parameters()) // max(1, mod.total_routed_experts)
+                inactive += (mod.total_routed_experts - mod.effective_active_experts) * per_exp
+            elif hasattr(mod, "experts") and hasattr(mod, "top_k") and hasattr(mod, "num_experts"):
+                per_exp = sum(p.numel() for p in mod.experts.parameters()) // max(1, mod.num_experts)
+                inactive += (mod.num_experts - mod.top_k) * per_exp
+        return total - inactive
+
     def benchmark_model_step(
         name: str,
         factory,
@@ -272,6 +302,7 @@ def _(
         try:
             model = factory().cuda()
             n_params = sum(p.numel() for p in model.parameters())
+            n_active = _active_params_count(model)
             model.train()
 
             opt = torch.optim.AdamW(model.parameters(), lr=3e-4, weight_decay=0.05, fused=True)
@@ -306,13 +337,20 @@ def _(
             torch.cuda.synchronize()
             elapsed = time.perf_counter() - t0
 
+            tok_s = (batch_size * seq_len * measure_steps) / elapsed
+            achieved_tflops = (6.0 * n_active * tok_s) / 1e12
+            peak_tf = _estimate_gpu_peak_tflops(torch.cuda.get_device_name(0), USE_BF16)
+            mfu_pct = round(100.0 * achieved_tflops / peak_tf, 2) if peak_tf else None
             result = {
                 "model": name,
                 "params_M": round(n_params / 1e6, 2),
+                "active_M": round(n_active / 1e6, 2),
                 "seq_len": seq_len,
                 "batch_size": batch_size,
                 "ms_per_step": round((elapsed / measure_steps) * 1000.0, 2),
-                "tok_per_sec": round((batch_size * seq_len * measure_steps) / elapsed, 1),
+                "tok_per_sec": round(tok_s, 1),
+                "tflops_6N": round(achieved_tflops, 2),
+                "mfu_pct": mfu_pct,
                 "peak_vram_gb": round(torch.cuda.max_memory_allocated() / 1e9, 2),
                 "status": "OK",
             }
@@ -320,10 +358,13 @@ def _(
             result = {
                 "model": name,
                 "params_M": None,
+                "active_M": None,
                 "seq_len": seq_len,
                 "batch_size": batch_size,
                 "ms_per_step": None,
                 "tok_per_sec": 0.0,
+                "tflops_6N": None,
+                "mfu_pct": None,
                 "peak_vram_gb": None,
                 "status": "OOM",
             }
