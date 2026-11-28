@@ -230,8 +230,10 @@ def _(
             _micro_bs, _grad_accum = 32, 8
         elif _tier == "16x16":
             _micro_bs, _grad_accum = 16, 16
+        elif _vram_gb >= 90:
+            _micro_bs, _grad_accum = 64, 4   # Blackwell 96GB (~50 GB VRAM, eff=256)
         elif _vram_gb >= 70:
-            _micro_bs, _grad_accum = 32, 8   # Blackwell 96GB / A100 80GB / H100 (~28-30 GB VRAM)
+            _micro_bs, _grad_accum = 32, 8   # A100 80GB / H100 (~27 GB VRAM, eff=256)
         elif _vram_gb >= 35:
             _micro_bs, _grad_accum = 16, 16  # A100 40GB
         elif _vram_gb >= 20:
