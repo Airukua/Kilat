@@ -37,9 +37,16 @@ def _():
 
 @app.cell
 def _(mo):
+    import math
     import os
     from pathlib import Path
     import torch
+    import torch.nn.functional as F
+    from datasets import load_dataset
+    from huggingface_hub import HfApi, hf_hub_download
+    from torch.utils.data import DataLoader
+    from tqdm.auto import tqdm
+    from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
     # Always-defined output paths (never gated behind mo.stop so downstream UI cells always render)
     SFT_OUT_DIR = Path("./checkpoints/kilat_150m_sft")
@@ -81,13 +88,23 @@ def _(mo):
         )
     mo.md("## 1. Hardware & Environment\n" + "\n".join(_lines))
     return (
+        AutoModelForCausalLM,
+        AutoTokenizer,
         DPO_OUT_DIR,
+        DataLoader,
+        F,
+        HfApi,
         Path,
         SFT_OUT_DIR,
         build_adamw_param_groups,
+        get_cosine_schedule_with_warmup,
+        hf_hub_download,
+        load_dataset,
+        math,
         os,
         sync_eos_config,
         torch,
+        tqdm,
     )
 
 
@@ -141,10 +158,17 @@ def _(mo):
 
 @app.cell
 def _(
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    DataLoader,
     Path,
     SFT_OUT_DIR,
     base_model_ui,
     build_adamw_param_groups,
+    get_cosine_schedule_with_warmup,
+    hf_hub_download,
+    load_dataset,
+    math,
     mo,
     run_sft_btn,
     sft_bs_ui,
@@ -155,18 +179,12 @@ def _(
     sft_samples_ui,
     sync_eos_config,
     torch,
+    tqdm,
 ):
     mo.stop(
         not run_sft_btn.value,
         mo.md("*Klik **🚀 Stage 1: Jalankan Full SFT** untuk melatih model instruksi dari `AiRukua/kilat-small-150M`.*"),
     )
-
-    import math
-    from datasets import load_dataset
-    from huggingface_hub import hf_hub_download
-    from torch.utils.data import DataLoader
-    from tqdm.auto import tqdm
-    from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float32
@@ -372,7 +390,11 @@ def _(mo):
 
 @app.cell
 def _(
+    AutoModelForCausalLM,
+    AutoTokenizer,
     DPO_OUT_DIR,
+    DataLoader,
+    F,
     SFT_OUT_DIR,
     build_adamw_param_groups,
     dpo_beta_ui,
@@ -380,11 +402,14 @@ def _(
     dpo_dataset_ui,
     dpo_lr_ui,
     dpo_samples_ui,
+    get_cosine_schedule_with_warmup,
+    load_dataset,
     mo,
     run_dpo_btn,
     sft_max_len_ui,
     sync_eos_config,
     torch,
+    tqdm,
 ):
     mo.stop(
         not run_dpo_btn.value,
@@ -392,12 +417,6 @@ def _(
     )
     if not SFT_OUT_DIR.exists():
         mo.stop(True, mo.md(f"❌ Folder SFT `{SFT_OUT_DIR}` belum ada. Jalankan Stage 1 SFT terlebih dahulu."))
-
-    import torch.nn.functional as F
-    from datasets import load_dataset
-    from torch.utils.data import DataLoader
-    from tqdm.auto import tqdm
-    from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float32
@@ -623,13 +642,20 @@ def _(DPO_OUT_DIR, SFT_OUT_DIR, mo, os):
 
 
 @app.cell
-def _(DPO_OUT_DIR, SFT_OUT_DIR, eval_prompt_ui, mo, test_chat_btn, torch):
+def _(
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    DPO_OUT_DIR,
+    SFT_OUT_DIR,
+    eval_prompt_ui,
+    mo,
+    test_chat_btn,
+    torch,
+):
     mo.stop(not test_chat_btn.value)
     _model_dir = DPO_OUT_DIR if DPO_OUT_DIR.exists() else SFT_OUT_DIR
     if not _model_dir.exists():
         mo.stop(True, mo.md("❌ Belum ada checkpoint SFT/DPO lokal untuk diuji."))
-
-    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float32
@@ -660,14 +686,12 @@ def _(DPO_OUT_DIR, SFT_OUT_DIR, eval_prompt_ui, mo, test_chat_btn, torch):
 
 
 @app.cell
-def _(DPO_OUT_DIR, SFT_OUT_DIR, hf_token_ui, mo, os, push_hf_btn, push_repo_ui):
+def _(DPO_OUT_DIR, HfApi, SFT_OUT_DIR, hf_token_ui, mo, os, push_hf_btn, push_repo_ui):
     mo.stop(not push_hf_btn.value)
     _model_dir = DPO_OUT_DIR if DPO_OUT_DIR.exists() else SFT_OUT_DIR
     _token = (hf_token_ui.value or os.environ.get("HF_TOKEN", "")).strip()
     if not _model_dir.exists() or not _token:
         mo.stop(True, mo.md("❌ Pastikan model SFT/DPO sudah ada dan HF Write Token sudah diisi."))
-
-    from huggingface_hub import HfApi
 
     _api = HfApi(token=_token)
     _repo = push_repo_ui.value.strip()
