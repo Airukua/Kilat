@@ -125,13 +125,14 @@ def _(mo):
     )
     batch_tier_ui = mo.ui.dropdown(
         options={
-            "Auto (berdasarkan VRAM GPU)": "auto",
-            "32 x 8 (eff=256, ~28-30 GB VRAM — Aman 80-96 GB)": "32x8",
-            "64 x 4 (eff=256, ~55-60 GB VRAM — Blackwell 96 GB)": "64x4",
+            "Auto (berdasarkan VRAM GPU — target ~80% VRAM)": "auto",
+            "96 x 3 (eff=288, ~75 GB / ~80% VRAM — Blackwell 96 GB)": "96x3",
+            "64 x 4 (eff=256, ~50 GB VRAM — Aman 80-96 GB)": "64x4",
+            "32 x 8 (eff=256, ~27 GB VRAM — A100 80 GB)": "32x8",
             "16 x 16 (eff=256, ~16 GB VRAM — A100 40 GB)": "16x16",
         },
-        value="Auto (berdasarkan VRAM GPU)",
-        label="Micro-Batch x Grad Accum (eff_batch=256)",
+        value="Auto (berdasarkan VRAM GPU — target ~80% VRAM)",
+        label="Micro-Batch x Grad Accum (10B token budget)",
     )
     torch_compile_ui = mo.ui.checkbox(
         value=True,
@@ -217,21 +218,23 @@ def _(
     _total_train_tok = sum(int(np.load(_f, mmap_mode="r").size) for _f in _train_files)
     _total_val_tok = int(np.load(val_npy_path, mmap_mode="r").size) if val_npy_path.exists() else 0
 
-    # Step 2: Launch or resume 150M MoE pre-training (eff_batch=256)
+    # Step 2: Launch or resume 150M MoE pre-training
     # Per-Block torch.compile is validated on Blackwell SM 12.0 + PyTorch 2.11 (8.46 vs 7.92 step/s eager).
     if torch.cuda.is_available():
         _props = torch.cuda.get_device_properties(0)
         _vram_gb = _props.total_memory / 1e9
         _precision = "bf16" if torch.cuda.is_bf16_supported() else "fp16"
         _tier = batch_tier_ui.value
-        if _tier == "64x4":
+        if _tier == "96x3":
+            _micro_bs, _grad_accum = 96, 3
+        elif _tier == "64x4":
             _micro_bs, _grad_accum = 64, 4
         elif _tier == "32x8":
             _micro_bs, _grad_accum = 32, 8
         elif _tier == "16x16":
             _micro_bs, _grad_accum = 16, 16
         elif _vram_gb >= 90:
-            _micro_bs, _grad_accum = 64, 4   # Blackwell 96GB (~50 GB VRAM, eff=256)
+            _micro_bs, _grad_accum = 96, 3   # Blackwell 96GB (~75 GB / ~80% VRAM, eff=288)
         elif _vram_gb >= 70:
             _micro_bs, _grad_accum = 32, 8   # A100 80GB / H100 (~27 GB VRAM, eff=256)
         elif _vram_gb >= 35:
@@ -243,6 +246,14 @@ def _(
         _compile = "true" if (torch_compile_ui.value and _props.major >= 8) else "false"
     else:
         _precision, _micro_bs, _grad_accum, _compile = "fp32", 2, 1, "false"
+
+    _eff_batch = _micro_bs * _grad_accum
+    _max_steps = int(max_steps_input.value)
+    _decay_steps = None
+    if _max_steps == 19073 and _eff_batch != 256:
+        _max_steps = max(1, round(19073 * 256 / _eff_batch))
+        _decay_steps = max(1, round(3073 * 256 / _eff_batch))
+    _eval_bs = min(_micro_bs, 32)
 
     _out_dir = Path(output_dir_input.value)
     _has_ckpt = _out_dir.is_dir() and any(_out_dir.glob("checkpoint-*"))
@@ -258,14 +269,16 @@ def _(
         "--set", f"dataloader.train_data_path={train_npy_glob}",
         "--set", f"dataloader.eval_data_path={val_npy_path}",
         "--set", f"training.precision={_precision}",
-        "--set", f"training.max_steps={int(max_steps_input.value)}",
+        "--set", f"training.max_steps={_max_steps}",
         "--set", f"dataloader.train_batch_size={_micro_bs}",
-        "--set", f"dataloader.eval_batch_size={_micro_bs}",
+        "--set", f"dataloader.eval_batch_size={_eval_bs}",
         "--set", f"training.gradient_accumulation_steps={_grad_accum}",
         "--set", "training.use_chunked_loss=auto",
         "--set", f"training.torch_compile={_compile}",
         "--set", f"training.resume_from_checkpoint={_resume_flag}",
     ]
+    if _decay_steps is not None:
+        _cmd.extend(["--set", f"training.scheduler_kwargs.num_decay_steps={_decay_steps}"])
     subprocess.run(_cmd, check=True, env=_env)
 
     _export_note = ""
