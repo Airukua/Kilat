@@ -603,6 +603,10 @@ class TritonFlashMLAFunction(torch.autograd.Function):
         return dq_sem, dq_rope.to(ctx.q_rope_dtype), dk_sem, dk_rope, dv, None
 
 
+_compiler_disable = getattr(getattr(torch, "compiler", None), "disable", lambda fn: fn)
+
+
+@_compiler_disable
 def triton_flash_mla(
     q_sem: torch.Tensor,
     k_sem: torch.Tensor,

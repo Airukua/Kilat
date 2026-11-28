@@ -90,9 +90,15 @@ class TritonSiLUMulPairFunction(torch.autograd.Function):
 
 
 def triton_silu_mul(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-    """Compute ``F.silu(gate) * up``, using fused Triton kernel on CUDA BF16/FP16."""
+    """Compute ``F.silu(gate) * up``, using fused Triton kernel on eager CUDA BF16/FP16.
+
+    Under ``torch.compile``, delegates directly to ``F.silu(gate) * up`` so Inductor
+    fuses the pointwise op natively with zero graph break and zero triton_kernel_wrap overhead.
+    """
+    is_compiling = hasattr(torch, "compiler") and torch.compiler.is_compiling()
     if (
         HAS_TRITON
+        and not is_compiling
         and gate.is_cuda
         and up.is_cuda
         and gate.dtype == up.dtype

@@ -953,6 +953,10 @@ class ChunkedFlashDecayBNHDFunction(torch.autograd.Function):
         return grad_lam.to(ctx.input_lam_dtype), grad_v_bhnd.transpose(1, 2).to(ctx.input_v_dtype)
 
 
+_compiler_disable = getattr(getattr(torch, "compiler", None), "disable", lambda fn: fn)
+
+
+@_compiler_disable
 def triton_global_decay(lam_scores: torch.Tensor, V: torch.Tensor) -> torch.Tensor:
     """
     Differentiable causal exponential decay operator over sequences in (B, H, N, D) layout.
@@ -961,6 +965,7 @@ def triton_global_decay(lam_scores: torch.Tensor, V: torch.Tensor) -> torch.Tens
     return out
 
 
+@_compiler_disable
 def triton_global_decay_bnhd(lam_scores: torch.Tensor, V_bnhd: torch.Tensor) -> torch.Tensor:
     """
     Zero-copy differentiable causal exponential decay operator in native (B, N, H, D) layout.
