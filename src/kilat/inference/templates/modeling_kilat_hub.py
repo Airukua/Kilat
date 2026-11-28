@@ -382,19 +382,62 @@ def build_rope_cache(
 # 3. Cache Structure
 # ============================================================================
 
+class _HubRoPECache:
+    """Lightweight non-persistent RoPE (cos, sin) cache adding zero state_dict keys."""
+
+    def __init__(self, rope_dim: int, base: float = 10000.0, scale: float = 1.0, orig_max_pos: int = 4096):
+        self.rope_dim = rope_dim
+        self.base = base
+        self.scale = scale
+        self.orig_max_pos = orig_max_pos
+        self._cos: Optional[torch.Tensor] = None
+        self._sin: Optional[torch.Tensor] = None
+        self._max_len: int = 0
+        self._device: Optional[torch.device] = None
+        self._dtype: Optional[torch.dtype] = None
+
+    def get(self, seq_len: int, offset: int, device: torch.device, dtype: torch.dtype) -> Tuple[torch.Tensor, torch.Tensor]:
+        needed = offset + seq_len
+        if (
+            self._cos is None
+            or self._sin is None
+            or needed > self._max_len
+            or self._device != device
+            or self._dtype != dtype
+        ):
+            alloc = max(needed, 256)
+            self._cos, self._sin = build_rope_cache(
+                seq_len=alloc,
+                rope_dim=self.rope_dim,
+                device=device,
+                dtype=dtype,
+                base=self.base,
+                offset=0,
+                scale=self.scale,
+                original_max_position_embeddings=self.orig_max_pos,
+            )
+            self._max_len = alloc
+            self._device = device
+            self._dtype = dtype
+        return self._cos[:, :, offset : offset + seq_len, :], self._sin[:, :, offset : offset + seq_len, :]
+
+
 class LayerHybridCache(tuple):
     seq_len: int
     rope_is_rotated: bool
+    decay_z: Optional[torch.Tensor]
 
     def __new__(
         cls,
         items: Tuple[Any, ...],
         seq_len: int,
         rope_is_rotated: bool = True,
+        decay_z: Optional[torch.Tensor] = None,
     ) -> LayerHybridCache:
         obj = super().__new__(cls, items)
         obj.seq_len = int(seq_len)
         obj.rope_is_rotated = bool(rope_is_rotated)
+        obj.decay_z = decay_z
         return obj
 
 
@@ -551,7 +594,18 @@ class KilatAttention(nn.Module):
         else:
             self.register_parameter("synergy_gate", None)
 
-    def _apply_rope(self, t: torch.Tensor, offset: int, rope_dim: int) -> torch.Tensor:
+    def _apply_rope(
+        self,
+        t: torch.Tensor,
+        offset: int,
+        rope_dim: int,
+        cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    ) -> torch.Tensor:
+        if cos_sin is not None:
+            cos, sin = cos_sin
+            if cos.dtype != t.dtype:
+                cos, sin = cos.to(t.dtype), sin.to(t.dtype)
+            return apply_rotary_pos_emb(t, cos, sin)
         cos, sin = build_rope_cache(
             seq_len=t.shape[2],
             rope_dim=rope_dim,
@@ -569,11 +623,13 @@ class KilatAttention(nn.Module):
         x: torch.Tensor,
         past_key_values: Optional[Any] = None,
         use_cache: bool = False,
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Optional[LayerHybridCache]]:
         B, N, C = x.shape
         past_global_state = past_key_values[0] if (past_key_values and len(past_key_values) > 0) else None
         past_latent_kv = past_key_values[1] if (past_key_values and len(past_key_values) > 1) else None
         past_rope_k = past_key_values[2] if (past_key_values and len(past_key_values) > 2) else None
+        past_decay_z = getattr(past_key_values, "decay_z", None) if past_key_values is not None else None
 
         past_seq_len = 0
         if past_key_values is not None:
@@ -586,34 +642,61 @@ class KilatAttention(nn.Module):
 
         out_global = None
         new_global_state = None
+        new_decay_z = None
         if self.n_global_heads > 0 and self.v_proj_global is not None:
             v_g = self.v_proj_global(x)
             Dh = self.head_dim
             compute_dtype = torch.float64 if v_g.dtype == torch.float64 else torch.float32
             lam = torch.sigmoid(self.log_lambda.to(compute_dtype))
-            V_g = v_g.view(B, N, self.n_global_heads, Dh).transpose(1, 2).contiguous()
 
             if has_cache and past_global_state is not None:
                 lam_bc = lam.view(1, self.n_global_heads, 1)
                 acc = past_global_state.to(compute_dtype)
-                V_up = V_g.to(compute_dtype)
-                steps = []
-                for j in range(N):
-                    acc = lam_bc * acc + V_up[:, :, j, :]
-                    z_j = compute_decay_normalizer_from_logit(self.log_lambda.to(compute_dtype), past_seq_len + j).view(1, self.n_global_heads, 1)
-                    steps.append((acc / z_j).to(v_g.dtype))
-                out_global = torch.stack(steps, dim=2).transpose(1, 2).reshape(B, N, self.n_global_heads * Dh)
+                if N == 1:
+                    acc = lam_bc * acc + v_g.view(B, self.n_global_heads, Dh).to(compute_dtype)
+                    if past_decay_z is not None:
+                        z_cur = lam_bc * past_decay_z.to(compute_dtype) + 1.0
+                    else:
+                        z_cur = compute_decay_normalizer_from_logit(
+                            self.log_lambda.to(compute_dtype), past_seq_len
+                        ).view(1, self.n_global_heads, 1)
+                    out_global = (acc / z_cur).to(v_g.dtype).reshape(B, 1, self.n_global_heads * Dh)
+                else:
+                    V_up = v_g.view(B, N, self.n_global_heads, Dh).transpose(1, 2).to(compute_dtype)
+                    if past_decay_z is not None:
+                        z_cur = past_decay_z.to(compute_dtype)
+                    else:
+                        z_cur = compute_decay_normalizer_from_logit(
+                            self.log_lambda.to(compute_dtype), past_seq_len - 1
+                        ).view(1, self.n_global_heads, 1)
+                    steps = []
+                    for j in range(N):
+                        acc = lam_bc * acc + V_up[:, :, j, :]
+                        z_cur = lam_bc * z_cur + 1.0
+                        steps.append((acc / z_cur).to(v_g.dtype))
+                    out_global = torch.stack(steps, dim=2).transpose(1, 2).reshape(B, N, self.n_global_heads * Dh)
                 new_global_state = acc if use_cache else None
+                new_decay_z = z_cur if use_cache else None
             else:
+                V_g = v_g.view(B, N, self.n_global_heads, Dh).transpose(1, 2).contiguous()
                 out_d = triton_global_decay(lam.to(V_g.dtype) if V_g.dtype == torch.float64 else lam, V_g)
                 out_global = out_d.transpose(1, 2).reshape(B, N, self.n_global_heads * Dh)
                 if use_cache:
-                    lam_bc = lam.view(1, self.n_global_heads, 1)
-                    V_up = V_g.to(compute_dtype)
-                    acc = torch.zeros(B, self.n_global_heads, Dh, device=v_g.device, dtype=compute_dtype)
-                    for t in range(N):
-                        acc = lam_bc * acc + V_up[:, :, t, :]
-                    new_global_state = acc
+                    if N > 0:
+                        dist = torch.arange(N - 1, -1, -1, device=v_g.device, dtype=compute_dtype)
+                        u = F.logsigmoid(self.log_lambda.to(compute_dtype))
+                        weights = torch.exp(dist[:, None] * u[None, :])
+                        new_global_state = torch.einsum(
+                            "nh,bnhd->bhd",
+                            weights,
+                            v_g.view(B, N, self.n_global_heads, Dh).to(compute_dtype),
+                        )
+                        new_decay_z = compute_decay_normalizer_from_logit(
+                            self.log_lambda.to(compute_dtype), N - 1
+                        ).view(1, self.n_global_heads, 1)
+                    else:
+                        new_global_state = torch.zeros(B, self.n_global_heads, Dh, device=v_g.device, dtype=compute_dtype)
+                        new_decay_z = torch.zeros(1, self.n_global_heads, 1, device=v_g.device, dtype=compute_dtype)
 
         out_recall = None
         new_latent_kv = None
@@ -633,8 +716,10 @@ class KilatAttention(nn.Module):
             kv_latent = self.kv_a_norm(self.kv_a_proj(x))
             if self.use_rope:
                 k_rope_raw_new = self.k_rope_proj(x)
-                Q_rope_rot = self._apply_rope(Q_rope, past_seq_len, self.rope_head_dim)
-                k_rope_rot_new = self._apply_rope(k_rope_raw_new.unsqueeze(1), past_seq_len, self.rope_head_dim).squeeze(1)
+                Q_rope_rot = self._apply_rope(Q_rope, past_seq_len, self.rope_head_dim, cos_sin=rope_cos_sin)
+                k_rope_rot_new = self._apply_rope(
+                    k_rope_raw_new.unsqueeze(1), past_seq_len, self.rope_head_dim, cos_sin=rope_cos_sin
+                ).squeeze(1)
             else:
                 Q_rope_rot = None
                 k_rope_rot_new = None
@@ -650,8 +735,8 @@ class KilatAttention(nn.Module):
                 k_rope_comb = k_rope_rot_new
 
             if use_cache:
-                new_latent_kv = kv_combined.clone()
-                new_rope_k = k_rope_comb.clone() if self.use_rope else None
+                new_latent_kv = kv_combined
+                new_rope_k = k_rope_comb if self.use_rope else None
 
             kv_len = kv_combined.shape[1]
             use_rope_path = self.use_rope and Q_rope_rot is not None and k_rope_comb is not None
@@ -702,6 +787,7 @@ class KilatAttention(nn.Module):
                 (new_global_state, new_latent_kv, new_rope_k),
                 seq_len=current_seq_len,
                 rope_is_rotated=True,
+                decay_z=new_decay_z,
             )
 
         return output, present_cache
@@ -823,9 +909,14 @@ class DeepSeekMoE(nn.Module):
         N_r = self.total_routed_experts
         K_eff = self.effective_active_experts
 
-        shared_output = torch.zeros_like(x)
-        for s_expert in self.shared_experts:
-            shared_output = shared_output + s_expert(x)
+        if self.num_shared_experts == 1:
+            shared_output = self.shared_experts[0](x)
+        elif self.num_shared_experts > 1:
+            shared_output = self.shared_experts[0](x)
+            for s_expert in self.shared_experts[1:]:
+                shared_output = shared_output + s_expert(x)
+        else:
+            shared_output = torch.zeros_like(x)
 
         router_dtype = torch.float64 if x.dtype == torch.float64 else torch.float32
         router_logits = F.linear(x_flat.to(router_dtype), self.router.weight.to(router_dtype))
@@ -845,27 +936,47 @@ class DeepSeekMoE(nn.Module):
 
         flat_expert_ids = topk_indices.reshape(-1)
         flat_weights = topk_weights.reshape(-1)
-        counts = torch.bincount(flat_expert_ids, minlength=N_r)
+        use_batched_decode = (
+            not self.training
+            and x.is_cuda
+            and 0 < num_tokens <= 32
+            and self.routed_experts.drop.__class__ is nn.Identity
+        )
 
-        routed_output = torch.zeros_like(x_flat)
-        if num_tokens > 0:
-            sorted_expert_ids, perm = flat_expert_ids.sort()
-            sorted_token_ids = torch.div(perm, K_eff, rounding_mode="floor")
-            sorted_weights = flat_weights.index_select(0, perm).to(x.dtype).unsqueeze(-1)
-            sorted_inputs = x_flat.index_select(0, sorted_token_ids)
+        if use_batched_decode:
+            x_exp = x_flat.unsqueeze(1).expand(num_tokens, K_eff, D).reshape(-1, 1, D)
+            w_gu = self.routed_experts.gate_up_proj.index_select(0, flat_expert_ids).to(x.dtype).transpose(-2, -1)
+            w_dn = self.routed_experts.down_proj.index_select(0, flat_expert_ids).to(x.dtype).transpose(-2, -1)
+            gate, up = torch.bmm(x_exp, w_gu).chunk(2, dim=-1)
+            out_bmm = torch.bmm(F.silu(gate) * up, w_dn).squeeze(1) * flat_weights.to(x.dtype).unsqueeze(-1)
+            routed_output = out_bmm.view(num_tokens, K_eff, D).sum(dim=1)
+        else:
+            counts = torch.bincount(flat_expert_ids, minlength=N_r)
+            routed_output = torch.zeros_like(x_flat)
+            if num_tokens > 0:
+                sorted_expert_ids, perm = flat_expert_ids.sort()
+                sorted_token_ids = torch.div(perm, K_eff, rounding_mode="floor")
+                sorted_weights = flat_weights.index_select(0, perm).to(x.dtype).unsqueeze(-1)
+                sorted_inputs = x_flat.index_select(0, sorted_token_ids)
 
-            split_sizes = counts.tolist()
-            input_chunks = torch.split(sorted_inputs, split_sizes, dim=0)
-            out_chunks = [
-                self.routed_experts.forward_expert(idx, chunk)
-                for idx, (chunk, cnt) in enumerate(zip(input_chunks, split_sizes))
-                if cnt > 0
-            ]
-            if out_chunks:
-                sorted_outputs = torch.cat(out_chunks, dim=0) * sorted_weights
-                routed_output.index_add_(0, sorted_token_ids, sorted_outputs)
+                split_sizes = counts.tolist()
+                input_chunks = torch.split(sorted_inputs, split_sizes, dim=0)
+                out_chunks = [
+                    self.routed_experts.forward_expert(idx, chunk)
+                    for idx, (chunk, cnt) in enumerate(zip(input_chunks, split_sizes))
+                    if cnt > 0
+                ]
+                if out_chunks:
+                    sorted_outputs = torch.cat(out_chunks, dim=0) * sorted_weights
+                    routed_output.index_add_(0, sorted_token_ids, sorted_outputs)
 
         output = (shared_output.reshape(-1, D) + routed_output).reshape(B, S, D)
+
+        if not self.training and not torch.is_grad_enabled() and self.router_balance_mode == "bias_free":
+            return output, output.new_zeros(())
+
+        if use_batched_decode:
+            counts = torch.bincount(flat_expert_ids, minlength=N_r)
 
         denom = float(max(1, num_tokens * K_eff))
         expert_fraction = counts.to(router_dtype) / denom
@@ -926,8 +1037,14 @@ class Block(nn.Module):
         x: torch.Tensor,
         past_key_values: Optional[Any] = None,
         use_cache: bool = False,
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Any]]:
-        attn_out, present_cache = self.attn(self.rms1(x), past_key_values=past_key_values, use_cache=use_cache)
+        attn_out, present_cache = self.attn(
+            self.rms1(x),
+            past_key_values=past_key_values,
+            use_cache=use_cache,
+            rope_cos_sin=rope_cos_sin,
+        )
         x = x + attn_out
         mlp_out, aux_loss = self.mlp(self.rms2(x))
         x = x + self.resid_drop(mlp_out)
@@ -979,6 +1096,16 @@ class KilatModel(KilatPreTrainedModel):
         ])
         self.ln_f = RMSNorm(config.n_embd)
         self.gradient_checkpointing = False
+        self._rope_cache: Optional[_HubRoPECache] = (
+            _HubRoPECache(
+                rope_dim=config.rope_head_dim or ((config.n_embd // config.n_head) // 2),
+                base=getattr(config, "rope_base", 10000.0),
+                scale=getattr(config, "yarn_scale", None) or 1.0,
+                orig_max_pos=getattr(config, "yarn_base_seq_len", 4096),
+            )
+            if getattr(config, "use_rope", False)
+            else None
+        )
         self.post_init()
 
     def get_input_embeddings(self) -> nn.Embedding:
@@ -1008,6 +1135,17 @@ class KilatModel(KilatPreTrainedModel):
         if past_key_values is None or not isinstance(past_key_values, (tuple, list)):
             past_key_values = [None] * len(self.layers)
 
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        if self._rope_cache is not None:
+            past_seq_len = 0
+            for pkv in past_key_values:
+                if pkv is not None:
+                    past_seq_len = int(getattr(pkv, "seq_len", 0))
+                    if past_seq_len == 0 and len(pkv) > 1 and pkv[1] is not None:
+                        past_seq_len = int(pkv[1].shape[1])
+                    break
+            rope_cos_sin = self._rope_cache.get(x.shape[1], past_seq_len, x.device, x.dtype)
+
         present_key_values = [] if use_cache else None
         hidden_states = () if output_hidden_states else None
 
@@ -1024,10 +1162,16 @@ class KilatModel(KilatPreTrainedModel):
                     x,
                     past_key_values[i],
                     use_cache,
+                    rope_cos_sin,
                     use_reentrant=False,
                 )
             else:
-                x, _, present = block(x, past_key_values=past_key_values[i], use_cache=use_cache)
+                x, _, present = block(
+                    x,
+                    past_key_values=past_key_values[i],
+                    use_cache=use_cache,
+                    rope_cos_sin=rope_cos_sin,
+                )
 
             if use_cache:
                 present_key_values.append(present)
@@ -1076,6 +1220,16 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
             self.lm_head.weight = self.wte.weight
 
         self.gradient_checkpointing = False
+        self._rope_cache: Optional[_HubRoPECache] = (
+            _HubRoPECache(
+                rope_dim=config.rope_head_dim or ((config.n_embd // config.n_head) // 2),
+                base=getattr(config, "rope_base", 10000.0),
+                scale=getattr(config, "yarn_scale", None) or 1.0,
+                orig_max_pos=getattr(config, "yarn_base_seq_len", 4096),
+            )
+            if getattr(config, "use_rope", False)
+            else None
+        )
         self.post_init()
 
     def get_input_embeddings(self) -> nn.Embedding:
@@ -1131,7 +1285,14 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
             new_g = g_state.index_select(0, beam_idx) if g_state is not None else None
             new_kv = lat_kv.index_select(0, beam_idx) if lat_kv is not None else None
             new_rk = rope_k.index_select(0, beam_idx) if rope_k is not None else None
-            reordered.append(LayerHybridCache((new_g, new_kv, new_rk), seq_len=layer_cache.seq_len, rope_is_rotated=True))
+            reordered.append(
+                LayerHybridCache(
+                    (new_g, new_kv, new_rk),
+                    seq_len=layer_cache.seq_len,
+                    rope_is_rotated=True,
+                    decay_z=getattr(layer_cache, "decay_z", None),
+                )
+            )
         return tuple(reordered)
 
     def forward(
@@ -1154,9 +1315,20 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
         if past_key_values is None or not isinstance(past_key_values, (tuple, list)):
             past_key_values = [None] * len(self.layers)
 
+        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+        if self._rope_cache is not None:
+            past_seq_len = 0
+            for pkv in past_key_values:
+                if pkv is not None:
+                    past_seq_len = int(getattr(pkv, "seq_len", 0))
+                    if past_seq_len == 0 and len(pkv) > 1 and pkv[1] is not None:
+                        past_seq_len = int(pkv[1].shape[1])
+                    break
+            rope_cos_sin = self._rope_cache.get(x.shape[1], past_seq_len, x.device, x.dtype)
+
         present_key_values = [] if use_cache else None
         hidden_states = () if output_hidden_states else None
-        total_aux_loss = torch.tensor(0.0, device=x.device, dtype=x.dtype)
+        total_aux_loss = torch.zeros((), device=x.device, dtype=x.dtype)
         has_moe = False
 
         for i, block in enumerate(self.layers):
@@ -1172,10 +1344,16 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
                     x,
                     past_key_values[i],
                     use_cache,
+                    rope_cos_sin,
                     use_reentrant=False,
                 )
             else:
-                x, layer_aux_loss, present = block(x, past_key_values=past_key_values[i], use_cache=use_cache)
+                x, layer_aux_loss, present = block(
+                    x,
+                    past_key_values=past_key_values[i],
+                    use_cache=use_cache,
+                    rope_cos_sin=rope_cos_sin,
+                )
 
             if layer_aux_loss is not None:
                 total_aux_loss = total_aux_loss + layer_aux_loss

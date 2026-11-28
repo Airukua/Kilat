@@ -17,6 +17,7 @@ import torch.nn.functional as F
 from kilat.configs.model_config import KilatConfig
 from kilat.configs.training_config import TrainingConfig
 from kilat.engine.args import TrainingArguments
+from kilat.models.attention import LayerHybridCache
 from kilat.models.decay import run_global_decay_recurrence
 from kilat.models.ffn import DeepSeekMoE, SwiGLU
 from kilat.models.kernels.chunked_ce import chunked_linear_cross_entropy
@@ -461,3 +462,60 @@ def test_routed_3d_moe_legacy_state_dict_migration_and_batched_decode():
             targs = tcfg.to_training_arguments()
             restored = TrainingArguments.from_dict(targs.to_dict())
             assert restored.eval_max_batches == 150
+
+
+def test_macro_synergy_moe_cached_decode_z_and_legacy_tuple_parity():
+    with Scenario("Unit: M-05 Macro-Synergy 3D MoE Cached Decode (decay_z + legacy tuple + chunked prefill) Parity"):
+        with Given("a Macro-Synergy 3D MoE KilatTransformer with RoPE and bias_free router"):
+            torch.manual_seed(91)
+            cfg = KilatConfig(
+                vocab_size=64,
+                n_embd=32,
+                n_layer=2,
+                n_head=4,
+                latent_dim=16,
+                recall_ratio=0.5,
+                recall_pattern="macro_synergy",
+                use_rope=True,
+                rope_head_dim=8,
+                ffn_mode="moe",
+                num_experts=4,
+                active_experts=2,
+                num_shared_experts=1,
+                router_balance_mode="bias_free",
+            )
+            model = KilatTransformer(cfg).eval()
+            ids = torch.randint(0, 64, (2, 9))
+
+        with When("comparing full prefill vs 1-by-1 cached decode (with decay_z) vs chunked (4+3+2) vs legacy raw-tuple cache"):
+            with torch.no_grad():
+                full_logits = model(ids, use_cache=False).logits
+
+                # 1-by-1 incremental decode using cached decay_z
+                past = None
+                inc_steps = []
+                for t in range(ids.shape[1]):
+                    out = model(ids[:, t : t + 1], past_key_values=past, use_cache=True)
+                    inc_steps.append(out.logits)
+                    past = out.past_key_values
+                inc_logits = torch.cat(inc_steps, dim=1)
+
+                # Chunked prefill (4 + 3 + 2)
+                o1 = model(ids[:, :4], use_cache=True)
+                o2 = model(ids[:, 4:7], past_key_values=o1.past_key_values, use_cache=True)
+                o3 = model(ids[:, 7:], past_key_values=o2.past_key_values, use_cache=True)
+                chunk_logits = torch.cat([o1.logits, o2.logits, o3.logits], dim=1)
+
+                # Cache without decay_z attribute (tests compute_decay_normalizer_from_logit fallback)
+                no_z_past = tuple(
+                    LayerHybridCache(tuple(lc), seq_len=lc.seq_len, rope_is_rotated=True, decay_z=None)
+                    for lc in o1.past_key_values
+                )
+                o_legacy = model(ids[:, 4:5], past_key_values=no_z_past, use_cache=True)
+
+            with Then("all decode paths preserve exact M-05 numerical parity within 1e-5"):
+                assert (full_logits - inc_logits).abs().max().item() < 1e-5
+                assert (full_logits - chunk_logits).abs().max().item() < 1e-5
+                assert (full_logits[:, 4:5] - o_legacy.logits).abs().max().item() < 1e-5
+                assert o1.past_key_values[0].decay_z is not None
+                assert len(o1.past_key_values[0]) == 3

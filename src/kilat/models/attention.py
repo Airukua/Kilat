@@ -7,7 +7,7 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-from .decay import run_global_decay_recurrence
+from .decay import _run_global_decay_with_z
 from .mla import absorbed_recall_decode, apply_rope_to_tokens, fused_recall_attention
 from .norm import RMSNorm
 from .rope import apply_rotary_pos_emb, build_rope_cache
@@ -26,16 +26,19 @@ class LayerHybridCache(tuple):
 
     seq_len: int
     rope_is_rotated: bool
+    decay_z: Optional[torch.Tensor]
 
     def __new__(
         cls,
         items: Tuple[Any, ...],
         seq_len: int,
         rope_is_rotated: bool = True,
+        decay_z: Optional[torch.Tensor] = None,
     ) -> "LayerHybridCache":
         obj = super().__new__(cls, items)
         obj.seq_len = int(seq_len)
         obj.rope_is_rotated = bool(rope_is_rotated)
+        obj.decay_z = decay_z
         return obj
 
 
@@ -170,12 +173,17 @@ class KilatAttention(nn.Module):
         if self.n_global_heads == 0 or self.log_lambda is None or self.v_proj_global is None:
             B, N, _ = x.shape
             Dh = self.head_dim
-            out_global = torch.zeros(B, N, 0, device=x.device, dtype=x.dtype)
-            new_state = torch.zeros(B, 0, Dh, device=x.device, dtype=torch.float32) if use_cache else None
+            out_global = x.new_empty((B, N, 0))
+            new_state = x.new_empty((B, 0, Dh), dtype=torch.float32) if use_cache else None
+            if use_cache:
+                self._pending_decay_z: Optional[torch.Tensor] = None
             return out_global, new_state
 
+        past_decay_z = getattr(self, "_input_decay_z", None) if has_cache else None
+        if has_cache:
+            self._input_decay_z: Optional[torch.Tensor] = None
         V_global_flat = self.v_proj_global(x)
-        return run_global_decay_recurrence(
+        out_global, new_state, new_decay_z = _run_global_decay_with_z(
             v_global_flat=V_global_flat,
             log_lambda=self.log_lambda,
             n_global_heads=self.n_global_heads,
@@ -185,7 +193,11 @@ class KilatAttention(nn.Module):
             has_cache=has_cache,
             use_cache=use_cache,
             out_dtype=x.dtype,
+            past_decay_z=past_decay_z,
         )
+        if use_cache:
+            self._pending_decay_z = new_decay_z
+        return out_global, new_state
 
     def forward(
         self,
@@ -208,6 +220,8 @@ class KilatAttention(nn.Module):
         past_seq_len = _extract_past_seq_len(past_key_values, past_latent_kv)
         total_seq_len = past_seq_len + N
 
+        if has_cache:
+            self._input_decay_z = getattr(past_key_values, "decay_z", None)
         # Path 1: Global Decay
         out_global, new_global_state = self._run_global_decay_path(
             x=x,
@@ -216,6 +230,7 @@ class KilatAttention(nn.Module):
             has_cache=has_cache,
             use_cache=use_cache,
         )
+        new_decay_z = getattr(self, "_pending_decay_z", None) if use_cache else None
 
         # Path 2: Latent MLA
         new_latent_kv: Optional[torch.Tensor] = None
@@ -247,7 +262,7 @@ class KilatAttention(nn.Module):
                 kv_latent_combined = kv_latent
 
             if use_cache:
-                new_latent_kv = kv_latent_combined.clone()
+                new_latent_kv = kv_latent_combined
 
             kv_len = kv_latent_combined.shape[1]
             if not self.training and N == 1 and kv_len > 1:
@@ -288,7 +303,7 @@ class KilatAttention(nn.Module):
             out_recall = out_recall.transpose(1, 2).reshape(B, N, self.n_recall_heads * Dh)
 
         # Mechanistic Decoupled Projections & Synergy Gating
-        h_global = self.o_proj_global(out_global) if (self.n_global_heads > 0 and self.o_proj_global is not None) else None
+        h_global = self.o_proj_global(out_global) if (out_global is not None and self.n_global_heads > 0 and self.o_proj_global is not None) else None
         h_recall = self.o_proj_recall(out_recall) if (self.n_recall_heads > 0 and self.o_proj_recall is not None) else None
 
         if h_recall is not None and h_global is not None and self.synergy_gate is not None:
@@ -310,6 +325,7 @@ class KilatAttention(nn.Module):
                 (new_global_state, new_latent_kv),
                 seq_len=total_seq_len,
                 rope_is_rotated=True,
+                decay_z=new_decay_z,
             )
             return output, cache_obj
         return output
@@ -419,6 +435,8 @@ class KilatAttentionRoPE(KilatAttention):
         past_seq_len = _extract_past_seq_len(past_key_values, past_latent_kv)
         total_seq_len = past_seq_len + N
 
+        if has_cache:
+            self._input_decay_z = getattr(past_key_values, "decay_z", None)
         # Path 1: Global Decay
         out_global, new_global_state = self._run_global_decay_path(
             x=x,
@@ -427,6 +445,7 @@ class KilatAttentionRoPE(KilatAttention):
             has_cache=has_cache,
             use_cache=use_cache,
         )
+        new_decay_z = getattr(self, "_pending_decay_z", None) if use_cache else None
 
         # Path 2: Latent MLA + Decoupled RoPE
         new_latent_kv: Optional[torch.Tensor] = None
@@ -500,8 +519,8 @@ class KilatAttentionRoPE(KilatAttention):
                 k_rope_rotated_shared = k_rope_new_rotated
 
             if use_cache:
-                new_latent_kv = kv_latent_combined.clone()
-                new_rope_k = k_rope_rotated_shared.clone()
+                new_latent_kv = kv_latent_combined
+                new_rope_k = k_rope_rotated_shared
 
             kv_len = kv_latent_combined.shape[1]
             scale = math.sqrt(Dh + Rd) * getattr(self, "yarn_attn_factor", 1.0)
@@ -534,7 +553,7 @@ class KilatAttentionRoPE(KilatAttention):
                 ).transpose(1, 2).reshape(B, N, Hr * Dh)
 
         # Mechanistic Decoupled Projections & Synergy Gating
-        h_global = self.o_proj_global(out_global) if (self.n_global_heads > 0 and self.o_proj_global is not None) else None
+        h_global = self.o_proj_global(out_global) if (out_global is not None and self.n_global_heads > 0 and self.o_proj_global is not None) else None
         h_recall = self.o_proj_recall(out_recall) if (self.n_recall_heads > 0 and self.o_proj_recall is not None) else None
 
         if h_recall is not None and h_global is not None and self.synergy_gate is not None:
@@ -556,6 +575,7 @@ class KilatAttentionRoPE(KilatAttention):
                 (new_global_state, new_latent_kv, new_rope_k),
                 seq_len=total_seq_len,
                 rope_is_rotated=True,
+                decay_z=new_decay_z,
             )
             return output, cache_obj
         return output

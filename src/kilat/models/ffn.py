@@ -502,14 +502,26 @@ class DeepSeekMoE(nn.Module):
         # 3. Static-shape expert counts & 3D fused expert dispatch
         flat_expert_ids = topk_indices.reshape(-1)  # (T * K_eff,)
         flat_weights = topk_weights.reshape(-1)  # (T * K_eff,)
-        counts = torch.zeros(N_r, device=x.device, dtype=torch.int64)
-        if flat_expert_ids.numel() > 0:
-            counts.scatter_add_(0, flat_expert_ids, torch.ones_like(flat_expert_ids, dtype=torch.int64))
-
         x_routed = x_flat if x_flat.dtype == compute_dtype else x_flat.to(compute_dtype)
+        backend = self._select_dispatch_backend(x_routed, num_tokens) if num_tokens > 0 else _IMPL_EAGER
+
+        # Inference fast path: when bias_free (aux_loss == 0 identically) and no gradients are tracked,
+        # skip counts/scatter_add/router-entropy telemetry that is only consumed during training.
+        skip_eval_stats = (
+            not self.training
+            and not torch.is_grad_enabled()
+            and self.router_balance_mode == "bias_free"
+            and backend == _IMPL_BATCHED_MM
+        )
+        counts: Optional[torch.Tensor] = None
+        if not skip_eval_stats:
+            counts = torch.zeros(N_r, device=x.device, dtype=torch.int64)
+            if flat_expert_ids.numel() > 0:
+                counts.scatter_add_(0, flat_expert_ids, torch.ones_like(flat_expert_ids, dtype=torch.int64))
+
         if num_tokens > 0:
-            backend = self._select_dispatch_backend(x_routed, num_tokens)
             if backend == _IMPL_GROUPED_MM:
+                assert counts is not None
                 routed_output = self._run_grouped_mm_dispatch(
                     x_routed, flat_expert_ids, flat_weights, counts, K_eff
                 )
@@ -518,6 +530,7 @@ class DeepSeekMoE(nn.Module):
                     x_routed, flat_expert_ids, flat_weights, K_eff
                 )
             else:
+                assert counts is not None
                 routed_output = self._run_sparse_split_dispatch(
                     x_routed, flat_expert_ids, flat_weights, counts, K_eff
                 )
@@ -529,6 +542,10 @@ class DeepSeekMoE(nn.Module):
             shared_flat = shared_flat.to(compute_dtype)
         output = (shared_flat + routed_output).reshape(B, S, D)
 
+        if skip_eval_stats:
+            return output, output.new_zeros(())
+
+        assert counts is not None
         # 4. Exact DeepSeek-V2 load-balancing loss (normalized by K_eff so balanced sum == 1.0)
         denom = float(max(1, num_tokens * K_eff))
         expert_fraction = counts.to(router_dtype) / denom  # sums to 1.0!
