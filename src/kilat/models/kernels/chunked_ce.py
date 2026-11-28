@@ -441,7 +441,7 @@ if _HAS_CUSTOM_OP:
         loss_dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
         s = hidden.new_empty((), dtype=loss_dtype)
         gh = hidden.new_empty(hidden.shape, dtype=compute_dtype) if need_gx else hidden.new_empty((0,), dtype=compute_dtype)
-        gw = torch.empty_like(weight) if need_gw else weight.new_empty((0,), dtype=weight.dtype)
+        gw = weight.new_empty(weight.shape) if need_gw else weight.new_empty((0,), dtype=weight.dtype)
         return (
             s.clone(),
             s.clone(),

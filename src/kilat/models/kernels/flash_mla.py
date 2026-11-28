@@ -729,7 +729,9 @@ if _HAS_CUSTOM_OP:
         scale: float,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         B, H, N, _ = q_sem.shape
-        return torch.empty_like(q_sem), q_sem.new_empty((B * H, N), dtype=torch.float32)
+        # Real kernel allocates contiguous (B, H, N, Dh); new_empty guarantees contiguous strides
+        # even when q_sem is a non-contiguous transpose view (B, N, H, Dh).transpose(1, 2).
+        return q_sem.new_empty(q_sem.shape), q_sem.new_empty((B * H, N), dtype=torch.float32)
 
     @torch.library.custom_op("kilat::flash_mla_bwd", mutates_args=())
     def _flash_mla_bwd_op(
@@ -758,11 +760,11 @@ if _HAS_CUSTOM_OP:
         scale: float,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         return (
-            torch.empty_like(q_sem),
-            torch.empty_like(q_rope),
-            torch.empty_like(k_sem),
-            torch.empty_like(k_rope),
-            torch.empty_like(v),
+            q_sem.new_empty(q_sem.shape),
+            q_rope.new_empty(q_rope.shape),
+            k_sem.new_empty(k_sem.shape),
+            k_rope.new_empty(k_rope.shape),
+            v.new_empty(v.shape),
         )
 
     def _flash_mla_setup_context(ctx, inputs, output):

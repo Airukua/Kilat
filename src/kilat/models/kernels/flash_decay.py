@@ -968,8 +968,8 @@ def _flash_decay_fwd_impl(
 
     if V.numel() == 0:
         return (
-            V.clone(),
-            lam_scores.detach().to(aux_dtype).clone(),
+            V.contiguous().clone(),
+            lam_scores.detach().to(aux_dtype).contiguous().clone(),
             V.new_empty((H, N), dtype=aux_dtype),
             V.new_empty((H, N), dtype=aux_dtype),
         )
@@ -1016,8 +1016,12 @@ def _flash_decay_bwd_impl(
     y_bhnd = y_saved.transpose(1, 2).to(compute_dtype) if layout_bnhd else y_saved.to(compute_dtype)
     g_bhnd = grad_out.transpose(1, 2) if layout_bnhd else grad_out
     grad_lam, grad_v_bhnd = _pytorch_decay_bwd(g_bhnd, y_bhnd, lam_saved, z_mat, zp_mat, compute_dtype)
-    grad_v = grad_v_bhnd.transpose(1, 2).to(v_dtype) if layout_bnhd else grad_v_bhnd.to(v_dtype)
-    return grad_lam.to(lam_dtype), grad_v
+    grad_v = (
+        grad_v_bhnd.transpose(1, 2).to(v_dtype).contiguous()
+        if layout_bnhd
+        else grad_v_bhnd.to(v_dtype).contiguous()
+    )
+    return grad_lam.to(lam_dtype).contiguous(), grad_v
 
 
 if _HAS_CUSTOM_OP:
@@ -1040,8 +1044,8 @@ if _HAS_CUSTOM_OP:
         H = V.shape[2] if layout_bnhd else V.shape[1]
         N = V.shape[1] if layout_bnhd else V.shape[2]
         return (
-            torch.empty_like(V),
-            torch.empty_like(lam_scores, dtype=aux_dtype),
+            V.new_empty(V.shape),
+            lam_scores.new_empty(lam_scores.shape, dtype=aux_dtype),
             V.new_empty((H, N), dtype=aux_dtype),
             V.new_empty((H, N), dtype=aux_dtype),
         )
@@ -1073,8 +1077,8 @@ if _HAS_CUSTOM_OP:
         v_dtype: torch.dtype,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         return (
-            torch.empty_like(lam_saved, dtype=lam_dtype),
-            torch.empty_like(y_saved, dtype=v_dtype),
+            lam_saved.new_empty(lam_saved.shape, dtype=lam_dtype),
+            y_saved.new_empty(y_saved.shape, dtype=v_dtype),
         )
 
     def _flash_decay_setup_context(ctx, inputs, output):

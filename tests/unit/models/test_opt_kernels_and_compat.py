@@ -388,6 +388,19 @@ def test_cuda_triton_chunked_decay_flash_mla_and_swiglu_parity():
             assert torch.isfinite(loss_ev) and abs(ce_ev.item() - ce_16.item()) < 5e-2
             assert int(valid_ev.item()) == 32
 
+        if hasattr(torch, "library") and hasattr(torch.library, "opcheck"):
+            with Given("non-contiguous transposed (B, N, H, Dh).transpose(1, 2) inputs to kilat::flash_mla_fwd"):
+                q_s_nc = torch.randn(2, 32, 4, 64, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+                q_r_nc = torch.randn(2, 32, 4, 32, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+                k_s_nc = torch.randn(2, 32, 4, 64, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+                k_r_nc = torch.randn(2, 1, 32, 32, device=dev, dtype=torch.bfloat16)
+                v_nc = torch.randn(2, 32, 4, 64, device=dev, dtype=torch.bfloat16).transpose(1, 2)
+                assert not q_s_nc.is_contiguous()
+                torch.library.opcheck(
+                    torch.ops.kilat.flash_mla_fwd,
+                    (q_s_nc, q_r_nc, k_s_nc, k_r_nc, v_nc, float(96**0.5)),
+                )
+
 
 def test_routed_3d_moe_legacy_state_dict_migration_and_batched_decode():
     with Scenario("Unit: 3D RoutedSwiGLUExperts Migrates Legacy ModuleList state_dict (strict=True) & Matches Reference"):
