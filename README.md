@@ -48,9 +48,24 @@ Most existing LLM frameworks assume you have a cluster of 8x H100 GPUs. Trying t
 
 ---
 
-## 📊 Real-World Training Benchmark: Kilat v2.0 vs Hugging Face (Tesla T4 15.6 GB)
+## 📊 Real-World Training Benchmark: Kilat v2.0 vs Hugging Face
 
-Measured end-to-end (**forward + backward + fused AdamW step**) on a free **Google Colab Tesla T4 (15.6 GB)** with PyTorch `2.14.1+cu130` and Triton `3.8.0` using our reproducible benchmark notebook ([`notebooks/kilat_vs_hf_benchmark_colab.ipynb`](notebooks/kilat_vs_hf_benchmark_colab.ipynb)):
+Measured end-to-end (**forward + backward + fused AdamW step**) using our reproducible benchmark notebooks ([Marimo / molab](notebooks/kilat_vs_hf_benchmark_marimo.py) & [Google Colab](notebooks/kilat_vs_hf_benchmark_colab.ipynb)):
+
+### 🔥 NVIDIA RTX PRO 6000 Blackwell (96 GB, BF16)
+
+- **Suite 1 (`N=2048, B=16`, BF16)**: **Kilat v2.0 MoE** reaches **~290k+ tok/s** at **~15 GB** peak VRAM (**>2.2× faster** and **~3× less VRAM** than HF Mixtral's ~130k tok/s @ ~45 GB, and **~2.5× faster** than HF LLaMA-3/Qwen2 @ ~41 GB). **Kilat v2.0 Dense** reaches **~255k tok/s** at **~12.5 GB**.
+- **Suite 3 (`N=512 → 4096, B=8`, BF16)**: At `N=4096`, **Kilat v2.0 MoE** scales to **~275k tok/s** at **~15 GB** VRAM, while HF Mixtral (~127k tok/s @ ~45 GB) and HF LLaMA-3 (~108k tok/s @ ~41 GB) consume ~3× more VRAM.
+
+<p align="center">
+  <img src="images/kilat_vs_hf_blackwell_suite1.png" alt="Kilat v2.0 vs Hugging Face Suite 1 on NVIDIA RTX PRO 6000 Blackwell (BF16)" width="820" />
+</p>
+
+<p align="center">
+  <img src="images/kilat_vs_hf_blackwell_suite3.jpg" alt="Kilat v2.0 vs Hugging Face Suite 3 Context Scaling on NVIDIA RTX PRO 6000 Blackwell (BF16)" width="820" />
+</p>
+
+### 🧪 Google Colab Tesla T4 (15.6 GB, FP16 — Baseline `b069036`)
 
 <p align="center">
   <img src="images/kilat_vs_hf_benchmark.png" alt="Kilat v2.0 vs Hugging Face Training Benchmark on Tesla T4" width="820" />
