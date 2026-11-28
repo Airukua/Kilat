@@ -23,13 +23,18 @@ def _():
 
     mo.md(
         """
-        # ⚡ Kilat-150M MoE: Post-Training Pipeline (Full SFT + DPO)
+        # ⚡ Kilat-150M MoE: Post-Training Pipeline v2 (Clean Chat SFT + Anti-Verbosity DPO)
 
-        Notebook Marimo *end-to-end* untuk melatih **`AiRukua/kilat-small-150M`** menjadi model asisten instruksi (**Instruct**) menggunakan dataset yang paling cocok untuk skala **150M**:
+        Resep post-training yang sudah dikalibrasi khusus untuk skala **150M (`66.5M` aktif)** berdasarkan audit distribusi dataset nyata:
 
-        1. **Stage 1 — Full SFT:** [`HuggingFaceTB/smol-smoltalk`](https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk) *(dikurasi khusus oleh Hugging Face untuk SmolLM2-135M/360M)* atau [`yahma/alpaca-cleaned`](https://huggingface.co/datasets/yahma/alpaca-cleaned), dengan **exact prompt loss masking (`-100`)**, **FP32 master weights + BF16 autocast**, dan `weight_decay=0.0` untuk 1D params (`log_lambda`, RMSNorm).
-        2. **Stage 2 — Full DPO:** [`HuggingFaceH4/ultrafeedback_binarized`](https://huggingface.co/datasets/HuggingFaceH4/ultrafeedback_binarized) *(resep SmolLM2-135M-Instruct)* atau [`argilla/distilabel-capybara-dpo-7k-binarized`](https://huggingface.co/datasets/argilla/distilabel-capybara-dpo-7k-binarized), dengan frozen BF16 reference model + metrik `reward_margin` & `reward_acc`.
-        3. **Stage 3 — Uji Chat & Push ke Hugging Face Hub** lengkap dengan `eos_token_id=50256` (`<|endoftext|>`) di `config.json` **dan** `generation_config.json` agar berhenti rapi tanpa topic drift.
+        1. **Stage 1 — Clean Chat SFT (~12 menit):**
+           - **~25% `HuggingFaceTB/everyday-conversations-llama3.1-2k`** (di-upsample 4× = ~9k dialog santai multi-turn pendek: *"Hi"*, *"How are you"*, klarifikasi singkat).
+           - **Curated Identity & Greeting Pack** (~360 contoh: *"Who are you?"*, *"Hi, how are you?"*, *"I don't understand"* → identitas **Kilat Small 150M** yang ringkas).
+           - **Filtered `HuggingFaceTB/smol-smoltalk`** (membuang subset essay-rewriting/summarization yang menyebabkan jawaban bertele-tele, fokus ke QA singkat `<= 512` token).
+           - **LR `1.5e-4`, 3 epoch, FP32 master weights + AMP-BF16**, `weight_decay=0.0` pada 1D params (`log_lambda`, RMSNorm), dan `update_expert_bias()`.
+        2. **Stage 2 — Length-Normalized Anti-Verbosity DPO (~4 menit):**
+           - Memakai **mean per-token log-prob** (`beta=2.0`, ala SimPO/normalized DPO) + filter pasangan `ultrafeedback_binarized` yang ringkas (`len(chosen) <= 900` dan `<= 1.5× len(rejected)`) agar model **tidak menjadi cerewet/esai panjang**.
+        3. **Stage 3 — 5-Prompt Chat Sanity Suite + Push ke Hugging Face Hub** (`eos_token_id=50256` di `config.json` & `generation_config.json`).
         """
     )
     return (mo,)
@@ -39,6 +44,7 @@ def _():
 def _(mo):
     import math
     import os
+    import random
     from pathlib import Path
     import torch
     import torch.nn.functional as F
@@ -48,9 +54,151 @@ def _(mo):
     from tqdm.auto import tqdm
     from transformers import AutoModelForCausalLM, AutoTokenizer, get_cosine_schedule_with_warmup
 
-    # Always-defined output paths (never gated behind mo.stop so downstream UI cells always render)
-    SFT_OUT_DIR = Path("./checkpoints/kilat_150m_sft")
-    DPO_OUT_DIR = Path("./checkpoints/kilat_150m_sft_dpo")
+    # Always-defined paths & helpers (never gated behind mo.stop so all UI cells render cleanly)
+    SFT_OUT_DIR = Path("./checkpoints/kilat_150m_sft_v2")
+    DPO_OUT_DIR = Path("./checkpoints/kilat_150m_sft_dpo_v2")
+
+    # Exclude rewriting/summarization/long-doc subsets that bias 150M models into essay-editing mode
+    EXCLUDED_SMOLTALK_SOURCES = frozenset(
+        {
+            "smollm-rewrite-30k",
+            "explore-instruct-rewrite",
+            "smol-summarize-20k",
+            "smol-summarize-5k",
+            "longalign",
+            "self-oss-instruct",
+        }
+    )
+
+    KILAT_IDENTITY_CONVOS: list[list[dict[str, str]]] = [
+        [
+            {"role": "user", "content": "Hi"},
+            {"role": "assistant", "content": "Hi! How can I help you today?"},
+        ],
+        [
+            {"role": "user", "content": "Hello!"},
+            {"role": "assistant", "content": "Hello! What would you like to talk about or learn today?"},
+        ],
+        [
+            {"role": "user", "content": "Hi, how are you?"},
+            {"role": "assistant", "content": "I'm doing great, thanks for asking! How can I help you today?"},
+        ],
+        [
+            {"role": "user", "content": "Hey, how's it going?"},
+            {"role": "assistant", "content": "Going well, thanks! What can I help you with?"},
+        ],
+        [
+            {"role": "user", "content": "Good morning!"},
+            {"role": "assistant", "content": "Good morning! How can I assist you today?"},
+        ],
+        [
+            {"role": "user", "content": "Who are you?"},
+            {
+                "role": "assistant",
+                "content": "I am Kilat Small 150M, a compact hybrid AI assistant built to answer questions clearly and concisely.",
+            },
+        ],
+        [
+            {"role": "user", "content": "What is your name?"},
+            {
+                "role": "assistant",
+                "content": "My name is Kilat Small 150M. I'm a lightweight language model here to help you.",
+            },
+        ],
+        [
+            {"role": "user", "content": "Tell me about yourself."},
+            {
+                "role": "assistant",
+                "content": "I am Kilat Small 150M, a small Mixture-of-Experts language model designed for fast, clear, and helpful answers.",
+            },
+        ],
+        [
+            {"role": "user", "content": "What can you do?"},
+            {
+                "role": "assistant",
+                "content": "I can answer general knowledge questions, explain science and everyday topics simply, brainstorm ideas, and have short conversations.",
+            },
+        ],
+        [
+            {"role": "user", "content": "Are you a human or an AI?"},
+            {
+                "role": "assistant",
+                "content": "I am an AI language model called Kilat Small 150M, not a human.",
+            },
+        ],
+        [
+            {"role": "user", "content": "Thanks for your help!"},
+            {"role": "assistant", "content": "You're welcome! Let me know if you need anything else."},
+        ],
+        [
+            {"role": "user", "content": "Thank you!"},
+            {"role": "assistant", "content": "Happy to help! Feel free to ask another question anytime."},
+        ],
+        [
+            {"role": "user", "content": "Bye!"},
+            {"role": "assistant", "content": "Goodbye! Have a great day!"},
+        ],
+        [
+            {"role": "user", "content": "Hi, how are you?"},
+            {"role": "assistant", "content": "I'm doing well, thank you! How are you doing?"},
+            {"role": "user", "content": "I'm good. Who are you?"},
+            {
+                "role": "assistant",
+                "content": "I'm Kilat Small 150M, a compact AI assistant ready to help with your questions.",
+            },
+        ],
+        [
+            {"role": "user", "content": "Explain photosynthesis simply."},
+            {
+                "role": "assistant",
+                "content": "Photosynthesis is how plants turn sunlight, water, and carbon dioxide into food (sugar) and oxygen.",
+            },
+            {"role": "user", "content": "What did you mean? I don't get it."},
+            {
+                "role": "assistant",
+                "content": "Simply put, plants use sunlight like a kitchen stove to cook water and air into their own food, and they release fresh oxygen for us to breathe.",
+            },
+        ],
+        [
+            {"role": "user", "content": "What is gravity?"},
+            {
+                "role": "assistant",
+                "content": "Gravity is the invisible force that pulls objects with mass toward each other. It keeps us on the ground and keeps Earth orbiting the Sun.",
+            },
+            {"role": "user", "content": "Can you make that even simpler?"},
+            {
+                "role": "assistant",
+                "content": "Gravity is Earth's invisible pull that stops things from floating into space and makes dropped objects fall down.",
+            },
+        ],
+        [
+            {"role": "user", "content": "I don't understand."},
+            {
+                "role": "assistant",
+                "content": "No problem! Tell me which part was confusing, and I will explain it in simpler words.",
+            },
+        ],
+        [
+            {"role": "user", "content": "What did you mean?"},
+            {
+                "role": "assistant",
+                "content": "Sorry if that was unclear! Let me know what you'd like me to clarify and I'll keep it short and simple.",
+            },
+        ],
+        [
+            {"role": "user", "content": "Hello, can you help me?"},
+            {"role": "assistant", "content": "Of course! What do you need help with today?"},
+            {"role": "user", "content": "What is RAM in a computer?"},
+            {
+                "role": "assistant",
+                "content": "RAM is your computer's short-term working memory. It holds the apps and data you are using right now so the CPU can access them quickly.",
+            },
+        ],
+        [
+            {"role": "user", "content": "Say hello in one short sentence."},
+            {"role": "assistant", "content": "Hello there! It's great to meet you."},
+        ],
+    ]
 
     def build_adamw_param_groups(model: torch.nn.Module, weight_decay: float = 0.01) -> list[dict]:
         """Keep 1D params (Global Decay log_lambda, RMSNorm, biases) at weight_decay=0.0."""
@@ -92,8 +240,10 @@ def _(mo):
         AutoTokenizer,
         DPO_OUT_DIR,
         DataLoader,
+        EXCLUDED_SMOLTALK_SOURCES,
         F,
         HfApi,
+        KILAT_IDENTITY_CONVOS,
         Path,
         SFT_OUT_DIR,
         build_adamw_param_groups,
@@ -102,6 +252,7 @@ def _(mo):
         load_dataset,
         math,
         os,
+        random,
         sync_eos_config,
         torch,
         tqdm,
@@ -112,47 +263,46 @@ def _(mo):
 def _(mo):
     base_model_ui = mo.ui.text(
         value="AiRukua/kilat-small-150M",
-        label="Base Pre-Trained Model (HF repo atau path lokal)",
+        label="Base Pre-Trained Model (selalu mulai dari BASE model, bukan SFT lama!)",
     )
-    sft_dataset_ui = mo.ui.dropdown(
-        options={
-            "HuggingFaceTB/smol-smoltalk (Direkomendasikan untuk 150M)": "HuggingFaceTB/smol-smoltalk",
-            "yahma/alpaca-cleaned (51k single-turn bersih)": "yahma/alpaca-cleaned",
-        },
-        value="HuggingFaceTB/smol-smoltalk (Direkomendasikan untuk 150M)",
-        label="Dataset SFT",
-    )
-    sft_samples_ui = mo.ui.number(
-        value=40000,
-        start=1000,
-        stop=460000,
+    smoltalk_samples_ui = mo.ui.number(
+        value=25000,
+        start=2000,
+        stop=150000,
         step=5000,
-        label="Jumlah Contoh SFT (40k ≈ ~10-15 menit di 1 GPU)",
+        label="Filtered Smol-SmolTalk QA Samples (ringkas <= 512 tok)",
     )
-    sft_epochs_ui = mo.ui.number(value=2, start=1, stop=5, step=1, label="SFT Epochs")
-    sft_lr_ui = mo.ui.number(value=3e-5, start=1e-6, stop=5e-4, step=5e-6, label="SFT Peak LR")
+    everyday_repeat_ui = mo.ui.number(
+        value=4,
+        start=1,
+        stop=8,
+        step=1,
+        label="Upsample everyday-conversations (4× ≈ 9,040 dialog santai)",
+    )
+    sft_epochs_ui = mo.ui.number(value=3, start=1, stop=5, step=1, label="SFT Epochs (3 disarankan untuk 150M)")
+    sft_lr_ui = mo.ui.number(value=1.5e-4, start=1e-5, stop=5e-4, step=1e-5, label="SFT Peak LR (1.5e-4 ala SmolLM2-135M)")
     sft_bs_ui = mo.ui.number(value=16, start=2, stop=64, step=2, label="SFT Micro Batch Size")
-    sft_max_len_ui = mo.ui.number(value=1024, start=256, stop=2048, step=256, label="Max Seq Length")
-    run_sft_btn = mo.ui.run_button(label="🚀 Stage 1: Jalankan Full SFT")
+    sft_max_len_ui = mo.ui.number(value=768, start=256, stop=2048, step=128, label="Max Seq Length")
+    run_sft_btn = mo.ui.run_button(label="🚀 Stage 1: Jalankan Clean Chat SFT (v2)")
 
     mo.vstack(
         [
-            mo.md("## 2. Stage 1 — Full Supervised Fine-Tuning (SFT)"),
+            mo.md("## 2. Stage 1 — Clean Chat Full SFT (Anti-Essay Mix)"),
             base_model_ui,
-            mo.hstack([sft_dataset_ui, sft_samples_ui], justify="start"),
+            mo.hstack([smoltalk_samples_ui, everyday_repeat_ui], justify="start"),
             mo.hstack([sft_epochs_ui, sft_lr_ui, sft_bs_ui, sft_max_len_ui], justify="start"),
             run_sft_btn,
         ]
     )
     return (
         base_model_ui,
+        everyday_repeat_ui,
         run_sft_btn,
         sft_bs_ui,
-        sft_dataset_ui,
         sft_epochs_ui,
         sft_lr_ui,
         sft_max_len_ui,
-        sft_samples_ui,
+        smoltalk_samples_ui,
     )
 
 
@@ -161,29 +311,32 @@ def _(
     AutoModelForCausalLM,
     AutoTokenizer,
     DataLoader,
+    EXCLUDED_SMOLTALK_SOURCES,
+    KILAT_IDENTITY_CONVOS,
     Path,
     SFT_OUT_DIR,
     base_model_ui,
     build_adamw_param_groups,
+    everyday_repeat_ui,
     get_cosine_schedule_with_warmup,
     hf_hub_download,
     load_dataset,
     math,
     mo,
+    random,
     run_sft_btn,
     sft_bs_ui,
-    sft_dataset_ui,
     sft_epochs_ui,
     sft_lr_ui,
     sft_max_len_ui,
-    sft_samples_ui,
+    smoltalk_samples_ui,
     sync_eos_config,
     torch,
     tqdm,
 ):
     mo.stop(
         not run_sft_btn.value,
-        mo.md("*Klik **🚀 Stage 1: Jalankan Full SFT** untuk melatih model instruksi dari `AiRukua/kilat-small-150M`.*"),
+        mo.md("*Klik **🚀 Stage 1: Jalankan Clean Chat SFT (v2)** untuk melatih ulang SFT dengan campuran dialog kasual + identitas + QA ringkas.*"),
     )
 
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -197,64 +350,76 @@ def _(
         _tok.pad_token = _tok.eos_token
     _eos_id = int(_tok.eos_token_id)
 
-    # Keep FP32 master weights so small fine-tuning LR updates never underflow BF16 ULP
     _model = AutoModelForCausalLM.from_pretrained(
         base_model_ui.value,
         trust_remote_code=True,
-        torch_dtype=torch.float32,
+        dtype=torch.float32,
     ).to(_device)
     _model.config.use_cache = False
     sync_eos_config(_model, _eos_id)
     _model.train()
 
-    _ds_name = sft_dataset_ui.value
-    print(f"📥 Loading SFT dataset: {_ds_name} ...")
-    _raw = load_dataset(_ds_name, split="train")
-    _n = min(int(sft_samples_ui.value), len(_raw))
-    _raw = _raw.shuffle(seed=42).select(range(_n))
-
-    def _encode_sft(example: dict) -> dict | None:
-        if "messages" in example and isinstance(example["messages"], list):
-            msgs = example["messages"]
-            ids: list[int] = []
-            labels: list[int] = []
-            for m in msgs:
-                role = m.get("role", "user")
-                content = str(m.get("content", "")).strip()
-                if not content:
-                    continue
-                if role == "assistant":
-                    prefix_ids = _tok.encode("### Assistant:\n", add_special_tokens=False)
-                    resp_ids = _tok.encode(content, add_special_tokens=False) + [_eos_id]
-                    ids.extend(prefix_ids + resp_ids)
-                    labels.extend([-100] * len(prefix_ids) + resp_ids)
-                elif role == "system":
-                    seg = _tok.encode(f"### System:\n{content}\n\n", add_special_tokens=False)
-                    ids.extend(seg)
-                    labels.extend([-100] * len(seg))
-                else:
-                    seg = _tok.encode(f"### User:\n{content}\n\n", add_special_tokens=False)
-                    ids.extend(seg)
-                    labels.extend([-100] * len(seg))
-        else:
-            instr = str(example.get("instruction", "")).strip()
-            inp = str(example.get("input", "")).strip()
-            out = str(example.get("output", "")).strip()
-            prompt = f"### User:\n{instr}\n{inp}\n\n### Assistant:\n" if inp else f"### User:\n{instr}\n\n### Assistant:\n"
-            p_ids = _tok.encode(prompt, add_special_tokens=False)
-            r_ids = _tok.encode(out, add_special_tokens=False) + [_eos_id]
-            ids = p_ids + r_ids
-            labels = [-100] * len(p_ids) + r_ids
-
-        ids = ids[:_max_len]
-        labels = labels[:_max_len]
-        # Require at least one unmasked shifted target token (labels[1:]) to avoid 0-token loss
-        if len(ids) < 8 or all(x == -100 for x in labels[1:]):
+    def _encode_messages(msgs: list[dict], max_tok_limit: int) -> dict | None:
+        ids: list[int] = []
+        labels: list[int] = []
+        for m in msgs:
+            role = m.get("role", "user")
+            content = str(m.get("content", "")).strip()
+            if not content:
+                continue
+            if role == "assistant":
+                prefix_ids = _tok.encode("### Assistant:\n", add_special_tokens=False)
+                resp_ids = _tok.encode(content, add_special_tokens=False) + [_eos_id]
+                ids.extend(prefix_ids + resp_ids)
+                labels.extend([-100] * len(prefix_ids) + resp_ids)
+            elif role == "system":
+                seg = _tok.encode(f"### System:\n{content}\n\n", add_special_tokens=False)
+                ids.extend(seg)
+                labels.extend([-100] * len(seg))
+            else:
+                seg = _tok.encode(f"### User:\n{content}\n\n", add_special_tokens=False)
+                ids.extend(seg)
+                labels.extend([-100] * len(seg))
+        if len(ids) < 8 or len(ids) > max_tok_limit or all(x == -100 for x in labels[1:]):
             return None
         return {"input_ids": ids, "labels": labels}
 
-    _encoded = [item for item in (_encode_sft(ex) for ex in _raw) if item is not None]
-    print(f"✅ Encoded {len(_encoded):,} valid SFT examples (prompt-masked with -100)")
+    # 1. Casual multi-turn everyday conversations (upsampled so greetings & follow-ups are strong)
+    print("📥 Loading HuggingFaceTB/everyday-conversations-llama3.1-2k (train_sft) ...")
+    _ev_raw = load_dataset("HuggingFaceTB/everyday-conversations-llama3.1-2k", split="train_sft")
+    _ev_encoded = [
+        item for item in (_encode_messages(ex["messages"], _max_len) for ex in _ev_raw) if item is not None
+    ]
+    _ev_repeat = int(everyday_repeat_ui.value)
+    _ev_mix = _ev_encoded * _ev_repeat
+
+    # 2. Curated Kilat identity & short clarification pack (~400 samples)
+    _id_base = [
+        item for item in (_encode_messages(conv, _max_len) for conv in KILAT_IDENTITY_CONVOS) if item is not None
+    ]
+    _id_mix = _id_base * 20
+
+    # 3. Filtered concise Smol-SmolTalk QA (dropping essay-rewriting & long summarization sources)
+    _target_smol = int(smoltalk_samples_ui.value)
+    print(f"📥 Loading & filtering HuggingFaceTB/smol-smoltalk (target {_target_smol:,} concise QA) ...")
+    _smol_raw = load_dataset("HuggingFaceTB/smol-smoltalk", split="train").shuffle(seed=42)
+    _smol_encoded: list[dict] = []
+    _smol_tok_cap = min(512, _max_len)
+    for _ex in _smol_raw:
+        if len(_smol_encoded) >= _target_smol:
+            break
+        if _ex.get("source", "") in EXCLUDED_SMOLTALK_SOURCES:
+            continue
+        _item = _encode_messages(_ex.get("messages", []), _smol_tok_cap)
+        if _item is not None:
+            _smol_encoded.append(_item)
+
+    _encoded = _smol_encoded + _ev_mix + _id_mix
+    random.Random(42).shuffle(_encoded)
+    print(
+        f"✅ Curated SFT Mix: {len(_encoded):,} total "
+        f"(concise SmolTalk={len(_smol_encoded):,}, everyday×{_ev_repeat}={len(_ev_mix):,}, identity={len(_id_mix):,})"
+    )
 
     def _collate(batch: list[dict]) -> dict[str, torch.Tensor]:
         max_l = max(len(x["input_ids"]) for x in batch)
@@ -287,7 +452,7 @@ def _(
 
     _step = 0
     _last_loss = 0.0
-    _pbar = tqdm(total=_total_steps, desc="SFT")
+    _pbar = tqdm(total=_total_steps, desc="SFT-v2")
     for _ep in range(_epochs):
         _opt.zero_grad(set_to_none=True)
         _acc = 0
@@ -339,10 +504,11 @@ def _(
 
     mo.md(
         f"""
-        ### ✅ Stage 1 SFT Selesai!
+        ### ✅ Stage 1 Clean Chat SFT (v2) Selesai!
         - **Saved to**: `{SFT_OUT_DIR}`
+        - **Mix**: `{len(_smol_encoded):,}` concise SmolTalk + `{len(_ev_mix):,}` everyday-conversations + `{len(_id_mix):,}` identity
         - **Steps**: `{_step:,}` | **Final Loss**: `{_last_loss:.4f}` (`PPL {math.exp(min(_last_loss, 20.0)):.2f}`)
-        - Lanjut ke **Stage 2 (DPO)** di bawah!
+        - Tip: Coba klik **🧪 Jalankan 5-Prompt Sanity Suite** di bawah dulu sebelum DPO, lalu lanjut **Stage 2 (Anti-Verbosity DPO)**!
         """
     )
     return
@@ -352,28 +518,39 @@ def _(
 def _(mo):
     dpo_dataset_ui = mo.ui.dropdown(
         options={
-            "HuggingFaceH4/ultrafeedback_binarized (Resep SmolLM2-135M)": "HuggingFaceH4/ultrafeedback_binarized",
-            "argilla/distilabel-capybara-dpo-7k-binarized (7.5k super cepat)": "argilla/distilabel-capybara-dpo-7k-binarized",
+            "HuggingFaceH4/ultrafeedback_binarized (Length-Balanced Filter)": "HuggingFaceH4/ultrafeedback_binarized",
+            "argilla/distilabel-capybara-dpo-7k-binarized (Concise Multi-Turn)": "argilla/distilabel-capybara-dpo-7k-binarized",
         },
-        value="HuggingFaceH4/ultrafeedback_binarized (Resep SmolLM2-135M)",
+        value="HuggingFaceH4/ultrafeedback_binarized (Length-Balanced Filter)",
         label="Dataset DPO",
     )
     dpo_samples_ui = mo.ui.number(
-        value=15000,
+        value=10000,
         start=500,
-        stop=61000,
+        stop=40000,
         step=2500,
-        label="Jumlah Pair DPO (15k ≈ ~8-12 menit di 1 GPU)",
+        label="Target Pair DPO Ringkas (10k ≈ ~3-4 menit)",
     )
-    dpo_beta_ui = mo.ui.number(value=0.1, start=0.02, stop=0.5, step=0.05, label="DPO Beta (0.1 standar)")
-    dpo_lr_ui = mo.ui.number(value=5e-6, start=5e-7, stop=5e-5, step=1e-6, label="DPO Peak LR (lebih kecil dari SFT)")
+    dpo_length_norm_ui = mo.ui.checkbox(
+        value=True,
+        label="Length-Normalized DPO (mean log-prob/token — cegah jawaban cerewet)",
+    )
+    dpo_beta_ui = mo.ui.number(
+        value=2.0,
+        start=0.05,
+        stop=5.0,
+        step=0.1,
+        label="DPO Beta (2.0 untuk Length-Norm; 0.1 jika unchecked)",
+    )
+    dpo_lr_ui = mo.ui.number(value=5e-6, start=5e-7, stop=5e-5, step=1e-6, label="DPO Peak LR")
     dpo_bs_ui = mo.ui.number(value=8, start=2, stop=32, step=2, label="DPO Micro Batch Size (pair)")
-    run_dpo_btn = mo.ui.run_button(label="🎯 Stage 2: Jalankan Full DPO")
+    run_dpo_btn = mo.ui.run_button(label="🎯 Stage 2: Jalankan Anti-Verbosity DPO (v2)")
 
     mo.vstack(
         [
-            mo.md("## 3. Stage 2 — Direct Preference Optimization (DPO)"),
+            mo.md("## 3. Stage 2 — Anti-Verbosity Direct Preference Optimization (DPO)"),
             mo.hstack([dpo_dataset_ui, dpo_samples_ui], justify="start"),
+            dpo_length_norm_ui,
             mo.hstack([dpo_beta_ui, dpo_lr_ui, dpo_bs_ui], justify="start"),
             run_dpo_btn,
         ]
@@ -382,6 +559,7 @@ def _(mo):
         dpo_beta_ui,
         dpo_bs_ui,
         dpo_dataset_ui,
+        dpo_length_norm_ui,
         dpo_lr_ui,
         dpo_samples_ui,
         run_dpo_btn,
@@ -400,6 +578,7 @@ def _(
     dpo_beta_ui,
     dpo_bs_ui,
     dpo_dataset_ui,
+    dpo_length_norm_ui,
     dpo_lr_ui,
     dpo_samples_ui,
     get_cosine_schedule_with_warmup,
@@ -413,7 +592,7 @@ def _(
 ):
     mo.stop(
         not run_dpo_btn.value,
-        mo.md("*Klik **🎯 Stage 2: Jalankan Full DPO** setelah Stage 1 SFT selesai.*"),
+        mo.md("*Klik **🎯 Stage 2: Jalankan Anti-Verbosity DPO (v2)** setelah Stage 1 SFT selesai.*"),
     )
     if not SFT_OUT_DIR.exists():
         mo.stop(True, mo.md(f"❌ Folder SFT `{SFT_OUT_DIR}` belum ada. Jalankan Stage 1 SFT terlebih dahulu."))
@@ -423,28 +602,27 @@ def _(
     _use_amp = _device.type == "cuda" and _amp_dtype == torch.bfloat16
     _max_len = int(sft_max_len_ui.value)
     _beta = float(dpo_beta_ui.value)
+    _length_norm = bool(dpo_length_norm_ui.value)
 
-    print(f"📥 Loading SFT policy (FP32 master weights) & frozen ref from {SFT_OUT_DIR} ...")
+    print(f"📥 Loading SFT-v2 policy (FP32 master weights) & frozen ref from {SFT_OUT_DIR} ...")
     _tok = AutoTokenizer.from_pretrained(str(SFT_OUT_DIR), trust_remote_code=True)
     if _tok.pad_token is None:
         _tok.pad_token = _tok.eos_token
     _eos_id = int(_tok.eos_token_id)
 
-    # Policy MUST stay in FP32 master weights so lr=5e-6 updates never underflow BF16 ULP
     _policy = AutoModelForCausalLM.from_pretrained(
         str(SFT_OUT_DIR),
         trust_remote_code=True,
-        torch_dtype=torch.float32,
+        dtype=torch.float32,
     ).to(_device)
     _policy.config.use_cache = False
     sync_eos_config(_policy, _eos_id)
     _policy.train()
 
-    # Frozen reference model loaded independently (~300 MB in BF16 for 150M)
     _ref = AutoModelForCausalLM.from_pretrained(
         str(SFT_OUT_DIR),
         trust_remote_code=True,
-        torch_dtype=_amp_dtype if _use_amp else torch.float32,
+        dtype=_amp_dtype if _use_amp else torch.float32,
     ).to(_device).eval()
     _ref.config.use_cache = False
     for _p in _ref.parameters():
@@ -452,10 +630,8 @@ def _(
 
     _ds_name = dpo_dataset_ui.value
     _split = "train_prefs" if "ultrafeedback" in _ds_name else "train"
-    print(f"📥 Loading DPO dataset: {_ds_name} ({_split}) ...")
-    _raw = load_dataset(_ds_name, split=_split)
-    _n = min(int(dpo_samples_ui.value), len(_raw))
-    _raw = _raw.shuffle(seed=42).select(range(_n))
+    print(f"📥 Loading & length-filtering DPO dataset: {_ds_name} ({_split}) ...")
+    _raw = load_dataset(_ds_name, split=_split).shuffle(seed=42)
 
     def _extract_last_assistant(msgs: list | str) -> str:
         if isinstance(msgs, str):
@@ -471,24 +647,31 @@ def _(
         rejected_text = _extract_last_assistant(ex.get("rejected", []))
         if not prompt_text or not chosen_text or not rejected_text or chosen_text == rejected_text:
             return None
+        # Filter out long essays and verbosity-biased pairs (chosen >> rejected)
+        if len(chosen_text) > 900 or len(chosen_text) > int(1.5 * max(len(rejected_text), 80)):
+            return None
         p_ids = _tok.encode(f"### User:\n{prompt_text}\n\n### Assistant:\n", add_special_tokens=False)
         c_ids = _tok.encode(chosen_text, add_special_tokens=False) + [_eos_id]
         r_ids = _tok.encode(rejected_text, add_special_tokens=False) + [_eos_id]
-        c_full = (p_ids + c_ids)[:_max_len]
-        r_full = (p_ids + r_ids)[:_max_len]
-        c_lbl = ([-100] * len(p_ids) + c_ids)[:_max_len]
-        r_lbl = ([-100] * len(p_ids) + r_ids)[:_max_len]
-        if (
-            len(c_full) < 8
-            or len(r_full) < 8
-            or all(x == -100 for x in c_lbl[1:])
-            or all(x == -100 for x in r_lbl[1:])
-        ):
+        c_full = p_ids + c_ids
+        r_full = p_ids + r_ids
+        if len(c_full) > _max_len or len(r_full) > _max_len:
+            return None
+        c_lbl = [-100] * len(p_ids) + c_ids
+        r_lbl = [-100] * len(p_ids) + r_ids
+        if len(c_full) < 8 or len(r_full) < 8 or all(x == -100 for x in c_lbl[1:]) or all(x == -100 for x in r_lbl[1:]):
             return None
         return {"c_ids": c_full, "c_lbl": c_lbl, "r_ids": r_full, "r_lbl": r_lbl}
 
-    _pairs = [p for p in (_encode_pair(ex) for ex in _raw) if p is not None]
-    print(f"✅ Encoded {len(_pairs):,} valid DPO preference pairs")
+    _target_pairs = int(dpo_samples_ui.value)
+    _pairs: list[dict] = []
+    for _ex in _raw:
+        if len(_pairs) >= _target_pairs:
+            break
+        _p = _encode_pair(_ex)
+        if _p is not None:
+            _pairs.append(_p)
+    print(f"✅ Encoded {len(_pairs):,} concise length-balanced DPO pairs (length_norm={_length_norm}, beta={_beta})")
 
     def _collate_dpo(batch: list[dict]) -> dict[str, torch.Tensor]:
         max_l = max(max(len(x["c_ids"]), len(x["r_ids"])) for x in batch)
@@ -511,7 +694,10 @@ def _(
         mask = shift_labels != -100
         safe_labels = shift_labels.clamp(min=0)
         per_tok = torch.gather(F.log_softmax(shift_logits, dim=-1), -1, safe_labels.unsqueeze(-1)).squeeze(-1)
-        return (per_tok * mask).sum(dim=-1)
+        summed = (per_tok * mask).sum(dim=-1)
+        if _length_norm:
+            return summed / mask.sum(dim=-1).clamp(min=1).float()
+        return summed
 
     _bs = int(dpo_bs_ui.value)
     _grad_acc = max(1, 32 // _bs)
@@ -539,7 +725,7 @@ def _(
     _sum_loss = 0.0
     _sum_margin = 0.0
     _sum_acc = 0.0
-    _pbar = tqdm(total=_total_steps, desc="DPO")
+    _pbar = tqdm(total=_total_steps, desc="DPO-v2")
 
     for _batch in _loader:
         _in = _batch["input_ids"].to(_device, non_blocking=True)
@@ -602,7 +788,7 @@ def _(
 
     mo.md(
         f"""
-        ### ✅ Stage 2 DPO Selesai!
+        ### ✅ Stage 2 Anti-Verbosity DPO (v2) Selesai!
         - **Saved to**: `{DPO_OUT_DIR}`
         - **Steps**: `{_step:,}` | **DPO Loss**: `{_last_loss:.4f}` | **Reward Margin**: `{_last_margin:+.3f}` | **Reward Acc**: `{100 * _last_acc:.1f}%`
         """
@@ -613,8 +799,8 @@ def _(
 @app.cell
 def _(DPO_OUT_DIR, SFT_OUT_DIR, mo, os):
     eval_prompt_ui = mo.ui.text_area(
-        value="Explain what gravity is in three simple sentences.",
-        label="Prompt Uji Chat",
+        value="Hi, how are you?",
+        label="Prompt Uji Custom",
     )
     push_repo_ui = mo.ui.text(
         value="AiRukua/kilat-small-150M-instruct",
@@ -625,20 +811,90 @@ def _(DPO_OUT_DIR, SFT_OUT_DIR, mo, os):
         kind="password",
         label="HF Write Token",
     )
-    test_chat_btn = mo.ui.run_button(label="💬 Uji Generasi Model Instruct")
+    sanity_suite_btn = mo.ui.run_button(label="🧪 Jalankan 5-Prompt Chat Sanity Suite (Wajib Sebelum Push!)")
+    test_chat_btn = mo.ui.run_button(label="💬 Uji Prompt Custom")
     push_hf_btn = mo.ui.run_button(label="☁️ Push Model Instruct ke Hugging Face")
 
     _active_dir = DPO_OUT_DIR if DPO_OUT_DIR.exists() else SFT_OUT_DIR
     mo.vstack(
         [
-            mo.md(f"## 4. Uji Chat & Push ke Hugging Face (`{_active_dir}`)"),
+            mo.md(f"## 4. Verifikasi Chat & Push ke Hugging Face (`{_active_dir}`)"),
+            sanity_suite_btn,
             eval_prompt_ui,
             test_chat_btn,
             mo.hstack([push_repo_ui, hf_token_ui], justify="start"),
             push_hf_btn,
         ]
     )
-    return eval_prompt_ui, hf_token_ui, push_hf_btn, push_repo_ui, test_chat_btn
+    return (
+        eval_prompt_ui,
+        hf_token_ui,
+        push_hf_btn,
+        push_repo_ui,
+        sanity_suite_btn,
+        test_chat_btn,
+    )
+
+
+@app.cell
+def _(
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    DPO_OUT_DIR,
+    SFT_OUT_DIR,
+    mo,
+    sanity_suite_btn,
+    torch,
+):
+    mo.stop(not sanity_suite_btn.value)
+    _model_dir = DPO_OUT_DIR if DPO_OUT_DIR.exists() else SFT_OUT_DIR
+    if not _model_dir.exists():
+        mo.stop(True, mo.md("❌ Belum ada checkpoint SFT/DPO v2 lokal untuk diuji."))
+
+    _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    _dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float32
+    _tok = AutoTokenizer.from_pretrained(str(_model_dir), trust_remote_code=True)
+    _m = AutoModelForCausalLM.from_pretrained(
+        str(_model_dir),
+        trust_remote_code=True,
+        dtype=_dtype,
+    ).to(_device).eval()
+
+    def _gen(prompt_str: str) -> str:
+        inputs = _tok(prompt_str, return_tensors="pt").to(_device)
+        with torch.no_grad():
+            out = _m.generate(
+                **inputs,
+                max_new_tokens=128,
+                do_sample=True,
+                temperature=0.6,
+                top_p=0.9,
+                top_k=50,
+                repetition_penalty=1.15,
+                use_cache=True,
+                eos_token_id=_tok.eos_token_id,
+                pad_token_id=_tok.eos_token_id,
+            )
+        return _tok.decode(out[0][inputs["input_ids"].shape[1] :], skip_special_tokens=True).strip()
+
+    _tests = [
+        ("Greeting", "### User:\nHi, how are you?\n\n### Assistant:\n"),
+        ("Identity", "### User:\nWho are you?\n\n### Assistant:\n"),
+        ("Simple Science", "### User:\nExplain what gravity is in two simple sentences.\n\n### Assistant:\n"),
+        ("Clarification", "### User:\nWhat did you mean? I don't get it.\n\n### Assistant:\n"),
+    ]
+    _rows = []
+    for _label, _p in _tests:
+        _ans = _gen(_p)
+        _rows.append(f"**[{_label}]** `{_p.splitlines()[1]}`\n> {_ans}")
+
+    # Multi-turn continuity test
+    _t1 = _gen("### User:\nHi, how are you?\n\n### Assistant:\n")
+    _t2 = _gen(f"### User:\nHi, how are you?\n\n### Assistant:\n{_t1}{_tok.eos_token}### User:\nWho are you?\n\n### Assistant:\n")
+    _rows.append(f"**[Multi-Turn]** `Hi, how are you?` → `{_t1}` → `Who are you?`\n> {_t2}")
+
+    mo.md(f"### 🧪 Hasil 5-Prompt Sanity Suite (`{_model_dir.name}`)\n\n" + "\n\n".join(_rows))
+    return
 
 
 @app.cell
@@ -655,7 +911,7 @@ def _(
     mo.stop(not test_chat_btn.value)
     _model_dir = DPO_OUT_DIR if DPO_OUT_DIR.exists() else SFT_OUT_DIR
     if not _model_dir.exists():
-        mo.stop(True, mo.md("❌ Belum ada checkpoint SFT/DPO lokal untuk diuji."))
+        mo.stop(True, mo.md("❌ Belum ada checkpoint SFT/DPO v2 lokal untuk diuji."))
 
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float32
@@ -663,7 +919,7 @@ def _(
     _m = AutoModelForCausalLM.from_pretrained(
         str(_model_dir),
         trust_remote_code=True,
-        torch_dtype=_dtype,
+        dtype=_dtype,
     ).to(_device).eval()
 
     _formatted = f"### User:\n{eval_prompt_ui.value.strip()}\n\n### Assistant:\n"
@@ -671,10 +927,11 @@ def _(
     with torch.no_grad():
         _out = _m.generate(
             **_inputs,
-            max_new_tokens=160,
+            max_new_tokens=200,
             do_sample=True,
-            temperature=0.7,
+            temperature=0.65,
             top_p=0.9,
+            top_k=50,
             repetition_penalty=1.15,
             use_cache=True,
             eos_token_id=_tok.eos_token_id,
@@ -691,7 +948,7 @@ def _(DPO_OUT_DIR, HfApi, SFT_OUT_DIR, hf_token_ui, mo, os, push_hf_btn, push_re
     _model_dir = DPO_OUT_DIR if DPO_OUT_DIR.exists() else SFT_OUT_DIR
     _token = (hf_token_ui.value or os.environ.get("HF_TOKEN", "")).strip()
     if not _model_dir.exists() or not _token:
-        mo.stop(True, mo.md("❌ Pastikan model SFT/DPO sudah ada dan HF Write Token sudah diisi."))
+        mo.stop(True, mo.md("❌ Pastikan model SFT/DPO v2 sudah ada dan HF Write Token sudah diisi."))
 
     _api = HfApi(token=_token)
     _repo = push_repo_ui.value.strip()
@@ -700,7 +957,7 @@ def _(DPO_OUT_DIR, HfApi, SFT_OUT_DIR, hf_token_ui, mo, os, push_hf_btn, push_re
         folder_path=str(_model_dir),
         repo_id=_repo,
         repo_type="model",
-        commit_message=f"Upload Kilat-150M Instruct ({_model_dir.name})",
+        commit_message=f"Upload Kilat-150M Instruct v2 ({_model_dir.name})",
     )
     mo.md(f"✅ Berhasil push ke **https://huggingface.co/{_repo}**!")
     return
