@@ -123,44 +123,56 @@ def _(mo):
         step=100,
         label="Max Training Steps (19,073 ~= 10B tokens @ eff_batch=256)",
     )
-    prepare_data_btn = mo.ui.run_button(label="📥 1. Download Pre-Tokenized FineWeb-Edu 10B (.npy)")
-    start_train_btn = mo.ui.run_button(label="🚀 2. Launch / Resume 150M MoE Training")
-    export_hf_btn = mo.ui.run_button(label="📦 3. Export Trained Checkpoint to HF")
+    auto_export_ui = mo.ui.checkbox(
+        value=True,
+        label="Auto-export Hugging Face setelah training selesai",
+    )
+    run_pipeline_btn = mo.ui.run_button(label="🚀 1-Click: Download 10B (.npy) + Launch / Resume Training")
+    export_hf_btn = mo.ui.run_button(label="📦 Export Trained Checkpoint to HF (Manual)")
 
     mo.vstack(
         [
-            mo.md("## 3. Training & Data Controls"),
+            mo.md("## 3. 1-Click Pre-Training Pipeline"),
             mo.hstack([output_dir_input, data_dir_input], justify="start"),
             mo.hstack([num_shards_input, max_steps_input], justify="start"),
-            mo.hstack([prepare_data_btn, start_train_btn, export_hf_btn], justify="start"),
+            auto_export_ui,
+            mo.hstack([run_pipeline_btn, export_hf_btn], justify="start"),
         ]
     )
     return (
+        auto_export_ui,
         data_dir_input,
         export_hf_btn,
         max_steps_input,
         num_shards_input,
         output_dir_input,
-        prepare_data_btn,
-        start_train_btn,
+        run_pipeline_btn,
     )
 
 
 @app.cell
 def _(
+    CONFIG_PATH,
     Path,
+    auto_export_ui,
     data_dir_input,
+    max_steps_input,
     mo,
     num_shards_input,
-    prepare_data_btn,
+    output_dir_input,
+    run_pipeline_btn,
+    torch,
 ):
     mo.stop(
-        not prepare_data_btn.value,
+        not run_pipeline_btn.value,
         mo.md(
-            "*Klik **1. Download Pre-Tokenized FineWeb-Edu 10B (.npy)** untuk langsung mengunduh shard `.npy` siap pakai dari `ShallowU/FineWeb-Edu-10B-Tokens-NPY` (tanpa tokenisasi ulang!).*"
+            "*Klik **🚀 1-Click: Download 10B (.npy) + Launch / Resume Training** untuk langsung mengunduh shard `.npy` (skip otomatis jika sudah ada) dan segera menjalankan pre-training 150M MoE.*"
         ),
     )
 
+    import os
+    import subprocess
+    import sys
     import numpy as np
     from huggingface_hub import snapshot_download
 
@@ -168,6 +180,7 @@ def _(
     _data_dir.mkdir(parents=True, exist_ok=True)
     _n_shards = int(num_shards_input.value)
 
+    # Step 1: Download pre-tokenized FineWeb-Edu 10B .npy shards (resumable & skips existing files)
     _patterns = ["edufineweb_val_000000.npy"] + [
         f"edufineweb_train_{_i:06d}.npy" for _i in range(1, _n_shards + 1)
     ]
@@ -185,39 +198,12 @@ def _(
     _total_train_tok = sum(int(np.load(_f, mmap_mode="r").size) for _f in _train_files)
     _total_val_tok = int(np.load(val_npy_path, mmap_mode="r").size) if val_npy_path.exists() else 0
 
-    mo.md(
-        f"✅ Pre-tokenized `.npy` siap dipakai (0 menit tokenisasi!): "
-        f"`{len(_train_files)}` shard train (`{_total_train_tok:,}` tokens) + val (`{_total_val_tok:,}` tokens) di `{_data_dir}`."
-    )
-    return train_npy_glob, val_npy_path
-
-
-@app.cell
-def _(
-    CONFIG_PATH,
-    Path,
-    data_dir_input,
-    max_steps_input,
-    mo,
-    output_dir_input,
-    start_train_btn,
-    torch,
-):
-    mo.stop(
-        not start_train_btn.value,
-        mo.md("*Klik **2. Launch / Resume 150M MoE Training** untuk memulai pre-training dari nol.*"),
-    )
-
-    import subprocess
-    import sys
-
+    # Step 2: Launch or resume 150M MoE pre-training immediately (safe VRAM tiers with eff_batch=256)
     if torch.cuda.is_available():
         _vram_gb = torch.cuda.get_device_properties(0).total_memory / 1e9
         _precision = "bf16" if torch.cuda.is_bf16_supported() else "fp16"
-        if _vram_gb >= 90:
-            _micro_bs, _grad_accum = 64, 4   # Blackwell A6000 96GB / H200
-        elif _vram_gb >= 70:
-            _micro_bs, _grad_accum = 32, 8   # A100 80GB / H100
+        if _vram_gb >= 70:
+            _micro_bs, _grad_accum = 32, 8   # Blackwell A6000 96GB / A100 80GB / H100 (~48 GB VRAM)
         elif _vram_gb >= 35:
             _micro_bs, _grad_accum = 16, 16  # A100 40GB
         elif _vram_gb >= 20:
@@ -229,16 +215,18 @@ def _(
         _precision, _micro_bs, _grad_accum, _compile = "fp32", 2, 1, "false"
 
     _out_dir = Path(output_dir_input.value)
-    _data_dir = Path(data_dir_input.value)
     _has_ckpt = _out_dir.is_dir() and any(_out_dir.glob("checkpoint-*"))
     _resume_flag = "latest" if _has_ckpt else "null"
+
+    _env = dict(os.environ)
+    _env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
     _cmd = [
         sys.executable, "-m", "kilat.cli", "train",
         "--config", str(CONFIG_PATH),
         "--set", f"training.output_dir={_out_dir}",
-        "--set", f"dataloader.train_data_path={_data_dir / 'edufineweb_train_*.npy'}",
-        "--set", f"dataloader.eval_data_path={_data_dir / 'edufineweb_val_000000.npy'}",
+        "--set", f"dataloader.train_data_path={train_npy_glob}",
+        "--set", f"dataloader.eval_data_path={val_npy_path}",
         "--set", f"training.precision={_precision}",
         "--set", f"training.max_steps={int(max_steps_input.value)}",
         "--set", f"dataloader.train_batch_size={_micro_bs}",
@@ -248,11 +236,34 @@ def _(
         "--set", f"training.torch_compile={_compile}",
         "--set", f"training.resume_from_checkpoint={_resume_flag}",
     ]
-    subprocess.run(_cmd, check=True)
+    subprocess.run(_cmd, check=True, env=_env)
+
+    _export_note = ""
+    if auto_export_ui.value and (_out_dir / "checkpoint-final").is_dir():
+        from kilat.inference.export_hf import convert_checkpoint_to_hf as _auto_export_hf
+        from transformers import AutoTokenizer as _AutoExportTok
+
+        _auto_hf_dir = _out_dir / "hf_export"
+        _auto_hf_dir.mkdir(parents=True, exist_ok=True)
+        _auto_export_hf(
+            checkpoint_dir=_out_dir / "checkpoint-final",
+            output_dir=_auto_hf_dir,
+            use_safetensors=True,
+            device="cpu",
+            strict=False,
+            skip_validation=False,
+            skip_tokenizer=False,
+        )
+        _AutoExportTok.from_pretrained("gpt2").save_pretrained(_auto_hf_dir)
+        _export_note = f"\n- **Auto-Export HF**: `{_auto_hf_dir}`"
+
     mo.md(
-        f"✅ Training selesai! `precision={_precision}`, `batch={_micro_bs}x{_grad_accum}`, `resume={_resume_flag}`, output di `{_out_dir}`."
+        f"✅ **Pipeline selesai!**\n"
+        f"- **Dataset**: `{len(_train_files)}` shard (`{_total_train_tok:,}` train + `{_total_val_tok:,}` val tokens)\n"
+        f"- **Training**: `precision={_precision}`, `batch={_micro_bs}x{_grad_accum}`, `compile={_compile}`, `resume={_resume_flag}`\n"
+        f"- **Checkpoints**: `{_out_dir}`{_export_note}"
     )
-    return
+    return train_npy_glob, val_npy_path
 
 
 @app.cell
