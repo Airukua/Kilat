@@ -107,21 +107,14 @@ def _(mo):
     )
     data_dir_input = mo.ui.text(
         value="./data_fineweb_edu",
-        label="Memmap Data Dir",
+        label="Pre-Tokenized .npy Data Dir",
     )
-    train_tokens_input = mo.ui.number(
-        value=10_000_000_000,
-        start=1_000_000,
-        stop=10_000_000_000,
-        step=100_000_000,
-        label="Target Train Tokens (FineWeb-Edu)",
-    )
-    val_tokens_input = mo.ui.number(
-        value=100_000_000,
-        start=100_000,
-        stop=500_000_000,
-        step=10_000_000,
-        label="Target Val Tokens",
+    num_shards_input = mo.ui.number(
+        value=99,
+        start=1,
+        stop=99,
+        step=1,
+        label="Train Shards (1 shard = 100M tok; 99 = full 10B)",
     )
     max_steps_input = mo.ui.number(
         value=19073,
@@ -130,7 +123,7 @@ def _(mo):
         step=100,
         label="Max Training Steps (19,073 ~= 10B tokens @ eff_batch=256)",
     )
-    prepare_data_btn = mo.ui.run_button(label="📥 1. Prepare FineWeb-Edu Memmap")
+    prepare_data_btn = mo.ui.run_button(label="📥 1. Download Pre-Tokenized FineWeb-Edu 10B (.npy)")
     start_train_btn = mo.ui.run_button(label="🚀 2. Launch / Resume 150M MoE Training")
     export_hf_btn = mo.ui.run_button(label="📦 3. Export Trained Checkpoint to HF")
 
@@ -138,7 +131,7 @@ def _(mo):
         [
             mo.md("## 3. Training & Data Controls"),
             mo.hstack([output_dir_input, data_dir_input], justify="start"),
-            mo.hstack([train_tokens_input, val_tokens_input, max_steps_input], justify="start"),
+            mo.hstack([num_shards_input, max_steps_input], justify="start"),
             mo.hstack([prepare_data_btn, start_train_btn, export_hf_btn], justify="start"),
         ]
     )
@@ -146,11 +139,10 @@ def _(mo):
         data_dir_input,
         export_hf_btn,
         max_steps_input,
+        num_shards_input,
         output_dir_input,
         prepare_data_btn,
         start_train_btn,
-        train_tokens_input,
-        val_tokens_input,
     )
 
 
@@ -159,70 +151,45 @@ def _(
     Path,
     data_dir_input,
     mo,
+    num_shards_input,
     prepare_data_btn,
-    train_tokens_input,
-    val_tokens_input,
 ):
     mo.stop(
         not prepare_data_btn.value,
-        mo.md("*Klik **1. Prepare FineWeb-Edu Memmap** untuk membuat `.npy` memmap.*"),
+        mo.md(
+            "*Klik **1. Download Pre-Tokenized FineWeb-Edu 10B (.npy)** untuk langsung mengunduh shard `.npy` siap pakai dari `ShallowU/FineWeb-Edu-10B-Tokens-NPY` (tanpa tokenisasi ulang!).*"
+        ),
     )
 
     import numpy as np
-    from datasets import load_dataset
-    from transformers import AutoTokenizer as _HFAutoTokenizer
+    from huggingface_hub import snapshot_download
 
     _data_dir = Path(data_dir_input.value)
     _data_dir.mkdir(parents=True, exist_ok=True)
-    train_npy_path = _data_dir / "fineweb_edu_train.npy"
-    val_npy_path = _data_dir / "fineweb_edu_validation_100M.npy"
-    _target_train = int(train_tokens_input.value)
-    _target_val = int(val_tokens_input.value)
+    _n_shards = int(num_shards_input.value)
 
-    if train_npy_path.exists() and val_npy_path.exists():
-        _tr_sz = np.load(train_npy_path, mmap_mode="r").size
-        _va_sz = np.load(val_npy_path, mmap_mode="r").size
-        _msg = f"✅ Memmap sudah ada: `train={_tr_sz:,}` tokens, `val={_va_sz:,}` tokens."
-    else:
-        import os
+    _patterns = ["edufineweb_val_000000.npy"] + [
+        f"edufineweb_train_{_i:06d}.npy" for _i in range(1, _n_shards + 1)
+    ]
+    snapshot_download(
+        repo_id="ShallowU/FineWeb-Edu-10B-Tokens-NPY",
+        repo_type="dataset",
+        local_dir=str(_data_dir),
+        allow_patterns=_patterns,
+        max_workers=8,
+    )
 
-        os.environ.setdefault("TOKENIZERS_PARALLELISM", "true")
-        _tok = _HFAutoTokenizer.from_pretrained("gpt2", use_fast=True)
-        _tok.model_max_length = 1_000_000_000  # Memmap concatenation doesn't feed GPT-2 (1024 limit) directly
-        _eos = _tok.eos_token_id
-        _val_mm = np.lib.format.open_memmap(val_npy_path, mode="w+", dtype=np.uint16, shape=(_target_val,))
-        _train_mm = np.lib.format.open_memmap(train_npy_path, mode="w+", dtype=np.uint16, shape=(_target_train,))
-        _ds = load_dataset("HuggingFaceFW/fineweb-edu", name="sample-10BT", split="train", streaming=True)
+    train_npy_glob = str(_data_dir / "edufineweb_train_*.npy")
+    val_npy_path = _data_dir / "edufineweb_val_000000.npy"
+    _train_files = sorted(_data_dir.glob("edufineweb_train_*.npy"))
+    _total_train_tok = sum(int(np.load(_f, mmap_mode="r").size) for _f in _train_files)
+    _total_val_tok = int(np.load(val_npy_path, mmap_mode="r").size) if val_npy_path.exists() else 0
 
-        _val_pos, _train_pos = 0, 0
-        with mo.status.progress_bar(total=_target_val + _target_train, title="Tokenizing FineWeb-Edu (Batched)") as _bar:
-            for _batch in _ds.iter(batch_size=1000):
-                _enc = _tok(_batch["text"], add_special_tokens=False, truncation=False)["input_ids"]
-                _flat = []
-                for _ids in _enc:
-                    _flat.extend(_ids)
-                    _flat.append(_eos)
-                _arr = np.asarray(_flat, dtype=np.uint16)
-
-                if _val_pos < _target_val:
-                    _take = min(len(_arr), _target_val - _val_pos)
-                    _val_mm[_val_pos : _val_pos + _take] = _arr[:_take]
-                    _val_pos += _take
-                    _bar.update(increment=_take)
-                    _arr = _arr[_take:]
-                if len(_arr) > 0 and _train_pos < _target_train:
-                    _take = min(len(_arr), _target_train - _train_pos)
-                    _train_mm[_train_pos : _train_pos + _take] = _arr[:_take]
-                    _train_pos += _take
-                    _bar.update(increment=_take)
-                if _val_pos >= _target_val and _train_pos >= _target_train:
-                    break
-        _val_mm.flush()
-        _train_mm.flush()
-        _msg = f"✅ Memmap selesai dibuat: `train={_train_pos:,}` tokens, `val={_val_pos:,}` tokens."
-
-    mo.md(_msg)
-    return train_npy_path, val_npy_path
+    mo.md(
+        f"✅ Pre-tokenized `.npy` siap dipakai (0 menit tokenisasi!): "
+        f"`{len(_train_files)}` shard train (`{_total_train_tok:,}` tokens) + val (`{_total_val_tok:,}` tokens) di `{_data_dir}`."
+    )
+    return train_npy_glob, val_npy_path
 
 
 @app.cell
@@ -270,8 +237,8 @@ def _(
         sys.executable, "-m", "kilat.cli", "train",
         "--config", str(CONFIG_PATH),
         "--set", f"training.output_dir={_out_dir}",
-        "--set", f"dataloader.train_data_path={_data_dir / 'fineweb_edu_train.npy'}",
-        "--set", f"dataloader.eval_data_path={_data_dir / 'fineweb_edu_validation_100M.npy'}",
+        "--set", f"dataloader.train_data_path={_data_dir / 'edufineweb_train_*.npy'}",
+        "--set", f"dataloader.eval_data_path={_data_dir / 'edufineweb_val_000000.npy'}",
         "--set", f"training.precision={_precision}",
         "--set", f"training.max_steps={int(max_steps_input.value)}",
         "--set", f"dataloader.train_batch_size={_micro_bs}",
