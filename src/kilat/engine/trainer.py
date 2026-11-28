@@ -665,9 +665,9 @@ class KilatTrainer:
             if acc_steps >= grad_acc:
                 self._optimizer_step()
                 self.state.global_step += 1
-                assert acc_loss_t is not None and acc_ce_t is not None and acc_aux_t is not None
-                avg_vals = (torch.stack([acc_loss_t, acc_ce_t, acc_aux_t]) / float(grad_acc)).tolist()
-                avg_loss, avg_ce_loss, avg_aux_loss = float(avg_vals[0]), float(avg_vals[1]), float(avg_vals[2])
+                avg_loss, avg_ce_loss, avg_aux_loss = self._finalize_accumulated_losses(
+                    acc_loss_t, acc_ce_t, acc_aux_t, grad_acc
+                )
                 self._last_ce_loss = avg_ce_loss
                 self._last_aux_loss = avg_aux_loss
                 acc_loss_t = None
@@ -784,9 +784,9 @@ class KilatTrainer:
             if is_last_acc_step:
                 self._optimizer_step()
                 self.state.global_step += 1
-                assert acc_loss_t is not None and acc_ce_t is not None and acc_aux_t is not None
-                avg_vals = (torch.stack([acc_loss_t, acc_ce_t, acc_aux_t]) / float(acc_steps)).tolist()
-                avg_loss, avg_ce_loss, avg_aux_loss = float(avg_vals[0]), float(avg_vals[1]), float(avg_vals[2])
+                avg_loss, avg_ce_loss, avg_aux_loss = self._finalize_accumulated_losses(
+                    acc_loss_t, acc_ce_t, acc_aux_t, acc_steps
+                )
                 self._last_ce_loss = avg_ce_loss
                 self._last_aux_loss = avg_aux_loss
                 acc_loss_t = None
@@ -843,6 +843,19 @@ class KilatTrainer:
         if getattr(cfg, "model_type", None) != "kilat_transformer":
             return False
         return not bool(getattr(cfg, "debug_nan_checks", False))
+
+    @staticmethod
+    def _finalize_accumulated_losses(
+        acc_loss_t: Optional[torch.Tensor],
+        acc_ce_t: Optional[torch.Tensor],
+        acc_aux_t: Optional[torch.Tensor],
+        divisor: int,
+    ) -> tuple[float, float, float]:
+        """Average accumulated loss tensors in a single host transfer after an optimizer step."""
+        if acc_loss_t is None or acc_ce_t is None or acc_aux_t is None:
+            raise RuntimeError("Accumulated loss tensors must not be None before optimizer step.")
+        avg_vals = (torch.stack([acc_loss_t, acc_ce_t, acc_aux_t]) / float(max(1, divisor))).tolist()
+        return float(avg_vals[0]), float(avg_vals[1]), float(avg_vals[2])
 
     def _forward_backward_tensors(
         self,
