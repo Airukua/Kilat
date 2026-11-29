@@ -46,6 +46,10 @@ def _(mo):
     import os
     import random
     from pathlib import Path
+
+    # Prevent allocator fragmentation across variable-length bucketed batches
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
     import torch
     import torch.nn.functional as F
     from datasets import load_dataset
@@ -240,8 +244,10 @@ def _(mo):
     GPU_VRAM_GB = (
         torch.cuda.get_device_properties(0).total_memory / 1e9 if torch.cuda.is_available() else 0.0
     )
-    DEFAULT_SFT_BS = 64 if GPU_VRAM_GB >= 75 else (32 if GPU_VRAM_GB >= 35 else 16)
-    DEFAULT_DPO_BS = 32 if GPU_VRAM_GB >= 75 else (16 if GPU_VRAM_GB >= 35 else 8)
+    # Hub modeling_kilat.py materializes full FP32 [B*T, 50259] logits (~12.3 GiB at B=64, T=1024);
+    # B=32 (SFT) & B=16 pairs (DPO) keep peak VRAM at ~45-50 GB on 96 GB Blackwell with zero OOM.
+    DEFAULT_SFT_BS = 32 if GPU_VRAM_GB >= 75 else (16 if GPU_VRAM_GB >= 35 else 8)
+    DEFAULT_DPO_BS = 16 if GPU_VRAM_GB >= 75 else (8 if GPU_VRAM_GB >= 35 else 4)
 
     _lines = [
         f"- **PyTorch**: `{torch.__version__}`",
