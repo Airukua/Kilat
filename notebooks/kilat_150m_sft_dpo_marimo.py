@@ -56,6 +56,17 @@ def _(mo):
     SFT_OUT_DIR = Path("./checkpoints/kilat_150m_sft_v2")
     DPO_OUT_DIR = Path("./checkpoints/kilat_150m_sft_dpo_v2")
 
+    # Standard Hugging Face Jinja2 chat_template matching our exact SFT/DPO format so
+    # users can call tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True)
+    KILAT_CHAT_TEMPLATE = (
+        "{% for message in messages %}"
+        "{% if message['role'] == 'system' %}### System:\n{{ message['content'].strip() }}\n\n"
+        "{% elif message['role'] == 'user' %}### User:\n{{ message['content'].strip() }}\n\n"
+        "{% elif message['role'] == 'assistant' %}### Assistant:\n{{ message['content'].strip() }}{{ eos_token }}"
+        "{% endif %}{% endfor %}"
+        "{% if add_generation_prompt %}### Assistant:\n{% endif %}"
+    )
+
     EXCLUDED_SMOLTALK_SOURCES = frozenset(
         {
             "smollm-rewrite-30k",
@@ -308,6 +319,7 @@ def _(mo):
         F,
         GPU_VRAM_GB,
         HfApi,
+        KILAT_CHAT_TEMPLATE,
         KILAT_IDENTITY_CONVOS,
         Path,
         SFT_OUT_DIR,
@@ -383,6 +395,7 @@ def _(
     AutoModelForCausalLM,
     AutoTokenizer,
     EXCLUDED_SMOLTALK_SOURCES,
+    KILAT_CHAT_TEMPLATE,
     KILAT_IDENTITY_CONVOS,
     Path,
     SFT_OUT_DIR,
@@ -419,6 +432,7 @@ def _(
     _tok = AutoTokenizer.from_pretrained(base_model_ui.value, trust_remote_code=True)
     if _tok.pad_token is None:
         _tok.pad_token = _tok.eos_token
+    _tok.chat_template = KILAT_CHAT_TEMPLATE
     _eos_id = int(_tok.eos_token_id)
 
     _model = AutoModelForCausalLM.from_pretrained(
@@ -651,6 +665,7 @@ def _(
     AutoTokenizer,
     DPO_OUT_DIR,
     F,
+    KILAT_CHAT_TEMPLATE,
     SFT_OUT_DIR,
     build_adamw_param_groups,
     build_bucketed_batches,
@@ -687,6 +702,7 @@ def _(
     _tok = AutoTokenizer.from_pretrained(str(SFT_OUT_DIR), trust_remote_code=True)
     if _tok.pad_token is None:
         _tok.pad_token = _tok.eos_token
+    _tok.chat_template = KILAT_CHAT_TEMPLATE
     _eos_id = int(_tok.eos_token_id)
 
     _policy = AutoModelForCausalLM.from_pretrained(
