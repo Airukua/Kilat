@@ -109,9 +109,17 @@ def _(mo, os):
     session_num_ui = mo.ui.number(
         value=1,
         start=1,
-        stop=15,
+        stop=16,
         step=1,
-        label="Nomor Sesi Estafet (1=shard 1..60, 2=61..120, ..., 5=241..300)",
+        label="Nomor Sesi Estafet (1=shard 1..60, 2=61..120, ..., 10=541..600)",
+    )
+    target_tokens_ui = mo.ui.dropdown(
+        options={
+            "60B Token (~122.070 step @ 48x5 — Rekomendasi)": 60,
+            "30B Token (~61.035 step @ 48x5)": 30,
+        },
+        value="60B Token (~122.070 step @ 48x5 — Rekomendasi)",
+        label="Target Total Token",
     )
     shards_per_session_ui = mo.ui.number(
         value=60,
@@ -135,7 +143,7 @@ def _(mo, os):
             "16 x 16 (eff=256, ~30 GB VRAM — A100 40 GB)": "16x16",
         },
         value="Auto (berdasarkan VRAM GPU — terukur aman)",
-        label="Micro-Batch x Grad Accum (30B token budget)",
+        label="Micro-Batch x Grad Accum",
     )
     torch_compile_ui = mo.ui.checkbox(
         value=True,
@@ -148,7 +156,7 @@ def _(mo, os):
             mo.md("## 3. Konfigurasi Sesi Estafet"),
             mo.hstack([hf_repo_ui, hf_token_ui], justify="start"),
             mo.hstack([session_num_ui, shards_per_session_ui, max_hours_ui], justify="start"),
-            mo.hstack([batch_tier_ui, torch_compile_ui], justify="start"),
+            mo.hstack([target_tokens_ui, batch_tier_ui, torch_compile_ui], justify="start"),
             run_relay_btn,
         ]
     )
@@ -160,6 +168,7 @@ def _(mo, os):
         run_relay_btn,
         session_num_ui,
         shards_per_session_ui,
+        target_tokens_ui,
         torch_compile_ui,
     )
 
@@ -177,6 +186,7 @@ def _(
     run_relay_btn,
     session_num_ui,
     shards_per_session_ui,
+    target_tokens_ui,
     torch,
     torch_compile_ui,
 ):
@@ -271,10 +281,11 @@ def _(
     else:
         _precision, _micro_bs, _grad_accum, _compile = "fp32", 2, 1, "false"
 
-    # Keep exact 30B token budget & 15% WSD cooldown when eff_batch != 256 (e.g., 48x5=240)
+    # Keep exact 30B/60B token budget & 15% WSD cooldown when eff_batch != 256 (e.g., 48x5=240)
     _eff_batch = _micro_bs * _grad_accum
-    _max_steps = round(57220 * 256 / _eff_batch)
-    _decay_steps = round(8583 * 256 / _eff_batch)
+    _scale = float(target_tokens_ui.value) / 30.0
+    _max_steps = round(57220 * _scale * 256 / _eff_batch)
+    _decay_steps = round(8583 * _scale * 256 / _eff_batch)
 
     # Step 4: Non-blocking background uploader watching atomic checkpoint saves
     _stop_sync = threading.Event()
