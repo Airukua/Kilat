@@ -310,8 +310,8 @@ def _(
         _mtime = (_newest / CHECKPOINT_MANIFEST_NAME).stat().st_mtime
         if _uploaded.get(_newest.name) == _mtime:
             return
-        try:
-            print(f"☁️ Uploading {_newest.name} -> {_hf_repo}/checkpoint-latest ...")
+
+        def _do_upload() -> None:
             _api.upload_folder(
                 folder_path=str(_newest),
                 repo_id=_hf_repo,
@@ -320,9 +320,25 @@ def _(
                 delete_patterns="*",
                 commit_message=f"Relay Session {_sess}: sync {_newest.name}",
             )
+
+        try:
+            print(f"☁️ Uploading {_newest.name} -> {_hf_repo}/checkpoint-latest ...")
+            _do_upload()
             _uploaded[_newest.name] = _mtime
             print(f"✅ Synced {_newest.name} to {_hf_repo}/checkpoint-latest")
         except Exception as _exc:
+            if "Private storage limit" in str(_exc):
+                try:
+                    verify_checkpoint_manifest(_newest)
+                    print(f"♻️ Private storage full; recreating {_hf_repo} and retrying {_newest.name} ...")
+                    _api.delete_repo(repo_id=_hf_repo, repo_type="model")
+                    _api.create_repo(repo_id=_hf_repo, repo_type="model", private=True, exist_ok=True)
+                    _do_upload()
+                    _uploaded[_newest.name] = _mtime
+                    print(f"✅ Reset repo & synced {_newest.name} to {_hf_repo}/checkpoint-latest")
+                    return
+                except Exception as _retry_exc:
+                    _exc = _retry_exc
             _sync_errors.append(str(_exc))
             print(f"⚠️ HF sync warning ({_newest.name}): {_exc}")
 
