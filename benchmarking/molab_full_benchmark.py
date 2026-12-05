@@ -68,6 +68,8 @@ def _(mo, mqar_btn, run, run_mqar_phase):
     _r = run_mqar_phase(run, sweep=True)
     mo.vstack([mo.md("## MQAR difficulty per config"), _r["difficulty"],
                mo.md("## MQAR vs reference (`inconclusive` = difference within seed noise)"), _r["summary"],
+               mo.md("## Numerical stability per arm"), _r["stability"],
+               mo.md("## LR sensitivity (Wortsman et al.)"), _r["lr_sensitivity"],
                *[mo.image(src=str(p)) for p in _r["figures"]]])
     return
 

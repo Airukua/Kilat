@@ -27,11 +27,15 @@ def autocast_setting(device: torch.device) -> Tuple[bool, torch.dtype, str]:
 
 
 def optimizer_step(model: nn.Module, loss: torch.Tensor, optimizer: torch.optim.Optimizer, scheduler: object,
-                   recipe: TrainRecipe, step: int) -> None:
-    """Finite-loss guard, backward, clip, optimizer.step() before scheduler.step() (CLAUDE.md invariant)."""
+                   recipe: TrainRecipe, step: int) -> torch.Tensor:
+    """Finite-loss guard, backward, clip, optimizer.step() before scheduler.step() (CLAUDE.md invariant).
+
+    Returns the pre-clip global gradient L2 norm as a device tensor (no host sync).
+    """
     if not torch.isfinite(loss):
         raise FloatingPointError(f"non-finite loss at step {step}")
     loss.backward()
-    torch.nn.utils.clip_grad_norm_(model.parameters(), recipe.grad_clip)
+    grad_norm = torch.nn.utils.clip_grad_norm_(model.parameters(), recipe.grad_clip)
     optimizer.step()
     scheduler.step()  # type: ignore[attr-defined]
+    return grad_norm

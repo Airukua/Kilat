@@ -60,6 +60,10 @@ def _(mo, run, run_btn, run_mqar_phase):
     mo.vstack([mo.md("## Ranking per hypothesis group (mean over configs per seed, then mean ± std over seeds)"),
                *[mo.vstack([mo.md(f"### {g}"), table]) for g, table in result["groups"].items()],
                mo.md("## Per config vs reference"), result["summary"],
+               mo.md("## Numerical stability per topology (OLMo 2 spike score, Wortsman log Z, Sun et al. massive "
+                     "activations, BF16 drift)"), result["stability"],
+               mo.md("## LR sensitivity (Wortsman et al.: lower = more robust; diverged LRs count as initial loss)"),
+               result["lr_sensitivity"],
                *[mo.image(src=str(p)) for p in result["figures"]]])
     return (result,)
 
@@ -73,6 +77,8 @@ def _(mo):
         - **H2 ratio**: a monotone 0 → 100 % M curve means proportion, not pattern, drives the result.
         - **H3 placement**: `DMDMDMDM` must beat the other 50 % orders beyond seed noise to claim placement matters.
         - **Micro vs macro**: `UUUUUUUU` and `DMDMDMDM` spend the same head budget; compare cost columns too.
+        - **Stability**: a topology that recalls better but has higher spike scores, LR sensitivity or massive
+          activations trades robustness for accuracy; report both.
         - A topology that wins on one config or one seed only is preliminary, not a finding.
         """
     )

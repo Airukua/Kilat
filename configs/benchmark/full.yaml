@@ -4,24 +4,36 @@ output: {directory: results/full, github_repo: Airukua/Kilat}
 verdict: {reference_arm: macro_synergy, min_seeds: 3}
 
 mqar:
-  # Sized for a 96 GB GPU (run vram_fit_check first). Estimated peak at B=256, L=1024: logits ~25 GB
-  # (8192 vocab, bf16 + fp32 loss + grads), activations ~8 GB, MLA scores up to ~13 GB -> ~45-60 GB.
+  # Zoology MQAR (Arora et al., ICLR 2024, App. E.2 / F.1; generator zoology/data/multiquery_ar.py):
+  # 100k train / 3k test, vocab 8192, 2 layers, AdamW wd 0.1, 10 % linear warmup, LR logspace(-4, -2, 4),
+  # 64 epochs. Batch 256 as in the repo's original_mqar_configs.py (paper: 8-64).
+  # Deviations: 4 heads (paper: 1; the mixed arms need >= 2 heads), cosine-to-floor after warmup (paper: unstated),
+  # a 3k val split for LR selection (paper reports the best LR on test), 3 seeds per cell (paper: 1).
   arms: [all_decay, all_mla, uniform_mixed, macro_synergy, llama_mha]
   arm_groups: {}
-  shape: {n_embd: 256, n_layer: 4, n_head: 4, ff_mult: 2.0, latent_ratio: 0.25, rope_fraction: 0.5,
+  shape: {n_embd: 256, n_layer: 2, n_head: 4, ff_mult: 2.0, latent_ratio: 0.25, rope_fraction: 0.5,
           init_scheme: width_scaled, ffn_mode: dense}
-  recipe: {steps: 1500, batch_size: 256, weight_decay: 0.01, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 0}
-  vocab_size: 8192        # Zoology MQAR vocabulary: keys/values no longer memorisable from a 256-token alphabet
-  grid: [[512, 32], [1024, 32], [512, 64], [1024, 64]]   # 2 x 2: length and KV count not confounded
-  n_train: 200000         # 1500 x 256 = 384k examples -> ~1.9 epochs (recorded per run)
-  n_val: 2000
-  n_test: 4000
+  recipe: {steps: 25000, batch_size: 256, weight_decay: 0.1, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 2500}
+  vocab_size: 8192
+  # Exp 1 (length at KV = N/16): (64,4) (128,8) (256,16) (512,32). Exp 2 (KV at N = 256): (256,8) ... (256,64).
+  grid: [[64, 4], [128, 8], [256, 16], [512, 32], [256, 8], [256, 32], [256, 64]]
+  power_a: 0.01             # generator default used by the official configs (paper text F.1 states 0.1)
+  random_non_queries: true  # Zoology default
+  n_train: 100000           # 25000 x 256 / 100000 = 64 epochs
+  n_val: 3000
+  n_test: 3000
   data_seed: 0
-  sweep_lrs: [0.0003, 0.001, 0.003]
+  sweep_lrs: [0.0001, 0.00046415888, 0.0021544347, 0.01]   # np.logspace(-4, -2, 4)
   sweep_seed: 0
   seeds: [0, 1, 2]
-  distance_bins: [[1, 64], [65, 128], [129, 256], [257, 512], [513, 1024]]
+  distance_bins: [[1, 32], [33, 64], [65, 128], [129, 256], [257, 512]]
   eval_chunk: 256
+  stability:              # kilat.benchmarking.stability; thresholds from the cited papers
+    spike_window: 1000      # OLMo 2 spike score: rolling window of previous values
+    spike_n_std: 7.0        # OLMo 2: >= 7 std from the rolling mean counts as a spike
+    massive_abs: 100.0      # Sun et al. 2024: |activation| > 100 ...
+    massive_ratio: 1000.0   # ... and >= 1000 x the median |activation| of its hidden state
+    probe_rows: 256         # eval rows for the initial loss l0 and the post-training probes
 
 time_to_quality:
   arms: [all_decay, all_mla, uniform_mixed, macro_synergy, llama_mha]

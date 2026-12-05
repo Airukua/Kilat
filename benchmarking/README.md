@@ -29,6 +29,28 @@ Shape (`ArmShape`), production optimizer grouping (`create_optimizer`: no decay 
 `cosine_with_min_lr` schedule, grad clip, steps, batch, identical data for every arm and seed, BF16 autocast
 (FP32 where BF16 is unsupported; never FP16), standard CE on logits.
 
+## MQAR protocol (Zoology)
+
+Data and recipe follow Arora et al., ICLR 2024 (App. E.2 / F.1) and `zoology/data/multiquery_ar.py`: 100k train /
+3k test examples, vocab 8192, power-law gaps (`power_a` 0.01), random non-query tokens, 2 layers, AdamW wd 0.1,
+10 % linear warmup, LR `logspace(-4, -2, 4)`, 64 epochs; Exp 1 lengths 64–512 at KV = N/16 and Exp 2 KV 8–64 at
+N = 256. Deviations (4 heads, val split for LR choice, 3 seeds, batch 256 from the repo config; ablation: 8 layers,
+16 epochs, Wortsman LR grid) are listed in each YAML.
+
+## Numerical stability (every MQAR run)
+
+| Metric | Source | Definition |
+|---|---|---|
+| `loss_spike_score`, `grad_spike_score` | OLMo 2 (arXiv 2501.00656) | % of steps ≥ 7 std from the rolling mean of the previous 1000 |
+| `lr_sensitivity` | Wortsman et al. (arXiv 2309.14322) | E_η[min(ℓ(η), ℓ0)] − ℓ* over the LR sweep; diverged = ℓ0 |
+| `output_logZ_mean/max` | Wortsman et al. | log-normalizer of the output softmax (output-logit divergence) |
+| `max_act`, `max_act_median_ratio`, `n_massive_layers` | Sun et al. (arXiv 2402.17762) | residual-stream \|a\| > 100 and ≥ 1000 × median |
+| `m_act_mean` | Qwen Gated Attention (arXiv 2505.06708) | mean over layers of the per-layer max \|a\| |
+| `bf16_logit_rel_l2` | — | BF16-autocast vs FP32 logits of the trained model |
+
+Not measured: max attention logit and attention-sink fraction (Wortsman, Qwen): Decay heads have no attention
+logits, so they do not compare across topologies.
+
 ## Validation before any training (`make_mqar_splits` raises)
 
 Label equals the value of the key at its position (no double shift); query count per example equals

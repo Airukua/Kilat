@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 import torch
 
-from kilat.benchmarking import arms, loss_ablation, mqar_benchmark, plots
+from kilat.benchmarking import arms, loss_ablation, mqar_benchmark, plots, stability
 from kilat.benchmarking.benchmark_config import BenchmarkConfig, fetch_benchmark_config, load_benchmark_config
 from kilat.benchmarking.results import append_rows_csv, compare_to_reference, environment_record, resolve_commit
 from kilat.benchmarking.recipe import autocast_setting, build_optimizer, optimizer_step
@@ -75,8 +75,44 @@ def run_mqar_phase(run: BenchmarkRun, sweep: bool) -> Dict[str, Any]:
     summary = compare_to_reference(results, "test_acc", run.config.verdict, ("seq_len", "kv_pairs"), higher_is_better=True)
     summary.to_csv(run.out / "mqar_summary.csv", index=False)
     figures = plots.plot_mqar(results, run.out / "plots") + plots.plot_efficiency(results, run.out / "plots", by="arm")
-    return {"difficulty": difficulty, "best_lr": best_lr, "results": results, "summary": summary,
-            "groups": arm_group_ranking(results, section.arm_groups), "figures": figures}
+    out = {"difficulty": difficulty, "best_lr": best_lr, "results": results, "summary": summary,
+           "groups": arm_group_ranking(results, section.arm_groups), "figures": figures,
+           "stability": stability_summary(results)}
+    if sweep:
+        out["lr_sensitivity"] = lr_sensitivity_table(pd.read_csv(run.out / "mqar_lr_sweep.csv"))
+        out["lr_sensitivity"].to_csv(run.out / "mqar_lr_sensitivity.csv", index=False)
+    out["stability"].to_csv(run.out / "mqar_stability.csv", index=False)
+    return out
+
+
+STABILITY_COLUMNS = ("loss_spike_score", "grad_spike_score", "grad_norm_max", "output_logZ_mean", "output_logit_absmax",
+                     "m_act_mean", "max_act", "max_act_median_ratio", "n_massive_layers", "bf16_logit_rel_l2")
+
+
+def stability_summary(results: Any) -> Any:
+    """Per arm: mean and std over configs and seeds of each stability metric, plus how many runs diverged."""
+    cols = [c for c in STABILITY_COLUMNS if c in results.columns]
+    table = results.groupby("arm")[cols].agg(["mean", "std"])
+    table.columns = [f"{c}_{s}" for c, s in table.columns]
+    table["n_failed"] = results.assign(failed=results["status"] != "ok").groupby("arm")["failed"].sum()
+    return table.reset_index()
+
+
+def lr_sensitivity_table(sweep: Any) -> Any:
+    """Wortsman LR sensitivity per (arm, seq_len, kv_pairs) from the sweep rows (diverged runs count as l0)."""
+    import pandas as pd
+
+    rows = []
+    for (arm, L, kv), g in sweep.groupby(["arm", "seq_len", "kv_pairs"]):
+        init = g["init_loss"].dropna()
+        if init.empty:
+            continue
+        final = [v if s == "ok" else float("nan") for v, s in zip(g["val_loss"], g["status"])]
+        best = g[g["status"] == "ok"].sort_values("val_loss").head(1)
+        rows.append({"arm": arm, "seq_len": L, "kv_pairs": kv, "lr_sensitivity": stability.lr_sensitivity(final, init.mean()),
+                     "n_lrs": len(g), "n_diverged": int((g["status"] != "ok").sum()),
+                     "best_lr": best["lr"].item() if len(best) else float("nan")})
+    return pd.DataFrame(rows)
 
 
 def arm_group_ranking(results: Any, groups: Dict[str, List[str]]) -> Dict[str, Any]:

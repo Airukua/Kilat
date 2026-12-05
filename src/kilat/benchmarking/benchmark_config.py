@@ -41,6 +41,17 @@ class TrainRecipe:
 
 
 @dataclass
+class StabilityMetrics:
+    """Thresholds of the published stability metrics (see kilat.benchmarking.stability)."""
+
+    spike_window: int  # OLMo 2: rolling window of previous values
+    spike_n_std: float  # OLMo 2: standard deviations that count as a spike
+    massive_abs: float  # Sun et al.: |activation| above this ...
+    massive_ratio: float  # ... and at least this many times the median |activation| of its hidden state
+    probe_rows: int  # eval-split rows used for initial loss and post-training probes
+
+
+@dataclass
 class MQARSection:
     arms: List[str]
     arm_groups: Dict[str, List[str]]  # named subsets for reading results (e.g. ablation hypotheses); may be {}
@@ -48,6 +59,8 @@ class MQARSection:
     recipe: TrainRecipe
     vocab_size: int
     grid: List[List[int]]  # [seq_len, kv_pairs] pairs, varied independently
+    power_a: float  # power-law exponent of key->query gaps (Zoology MQARConfig.power_a)
+    random_non_queries: bool  # fill non-query slots with random tokens (Zoology default: True)
     n_train: int
     n_val: int
     n_test: int
@@ -57,6 +70,7 @@ class MQARSection:
     seeds: List[int]
     distance_bins: List[List[int]]
     eval_chunk: int
+    stability: StabilityMetrics
 
 
 @dataclass
@@ -171,6 +185,11 @@ def validate_benchmark_config(cfg: BenchmarkConfig) -> None:
         for seq_len, kv in m.grid:
             _require(4 * kv <= seq_len and m.vocab_size // 2 > kv,
                      f"mqar.grid [{seq_len}, {kv}]: needs seq_len >= 4*kv and vocab_size//2 > kv")
+        _require(0 < m.power_a < 1, "mqar.power_a must be in (0, 1)")
+        st = m.stability
+        _require(min(st.spike_window, st.spike_n_std, st.massive_abs, st.massive_ratio, st.probe_rows) > 0,
+                 "mqar.stability values must be positive")
+        _require(st.probe_rows <= min(m.n_val, m.n_test), "mqar.stability.probe_rows exceeds n_val/n_test")
         bins = [b for pair in m.distance_bins for b in pair]
         _require(bins == sorted(bins), "mqar.distance_bins must be ascending and non-overlapping")
     if cfg.time_to_quality:

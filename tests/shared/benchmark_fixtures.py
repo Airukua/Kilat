@@ -18,9 +18,11 @@ _TINY: Dict[str, Any] = {
     "verdict": {"reference_arm": _MACRO, "min_seeds": 2},
     "mqar": {
         "arms": [_MACRO, "llama_mha", "DD"], "arm_groups": {"pure_vs_mixed": ["DD", _MACRO]},
-        "shape": _SHAPE, "recipe": _RECIPE, _VOCAB: _V, "grid": [[32, 4]],
+        "shape": _SHAPE, "recipe": _RECIPE, _VOCAB: _V, "grid": [[32, 4]], "power_a": 0.01, "random_non_queries": True,
         "n_train": 200, "n_val": 32, "n_test": 32, "data_seed": 0, "sweep_lrs": [0.001, 0.003], "sweep_seed": 0,
         "seeds": [0, 1], "distance_bins": [[1, 8], [9, 32]], "eval_chunk": 16,
+        "stability": {"spike_window": 2, "spike_n_std": 7.0, "massive_abs": 100.0, "massive_ratio": 1000.0,
+                      "probe_rows": 16},
     },
     "time_to_quality": {
         "arms": [_MACRO, "llama_mha"], "shape": _SHAPE, "recipe": {**_RECIPE, "batch_size": 2},

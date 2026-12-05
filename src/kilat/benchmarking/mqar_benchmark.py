@@ -19,10 +19,12 @@ from kilat.benchmarking.benchmark_config import MQARSection
 from kilat.benchmarking.protocol import set_seed
 from kilat.benchmarking.recipe import autocast_setting, build_optimizer, optimizer_step
 from kilat.benchmarking.results import append_rows_csv
+from kilat.benchmarking.stability import spike_score, trained_model_stability
 from kilat.benchmarking.tasks import mqar
 
 Batch = Tuple[torch.Tensor, torch.Tensor]
 BestLR = Dict[Tuple[str, int, int], float]
+ORACLE_CHUNK_ROWS = 32  # memory bound for the oracle check only (32 x 1024 x 8192 fp32 = 1 GiB); not an experiment value
 
 
 @dataclass
@@ -36,7 +38,8 @@ class MQARSplits:
 
 def make_mqar_splits(section: MQARSection, seq_len: int, num_kv_pairs: int) -> MQARSplits:
     """Build and validate train/val/test for one (seq_len, kv_pairs) config."""
-    task = mqar.MQARConfig(seq_len=seq_len, vocab_size=section.vocab_size, num_kv_pairs=num_kv_pairs)
+    task = mqar.MQARConfig(seq_len=seq_len, vocab_size=section.vocab_size, num_kv_pairs=num_kv_pairs,
+                           power_a=section.power_a, random_non_queries=section.random_non_queries)
     seed = section.data_seed + 1_000 * seq_len + num_kv_pairs  # distinct, reproducible stream per config
     sizes = (section.n_train, section.n_val, section.n_test)
     splits = MQARSplits(seq_len, num_kv_pairs, *(mqar.generate_dataset(task, n, seed + i) for i, n in enumerate(sizes, 1)))
@@ -62,9 +65,10 @@ def validate_mqar_splits(splits: MQARSplits, vocab_size: int) -> None:
     per_row = (y != -100).sum(1)
     if int(per_row.min()) != kv or int(per_row.max()) != kv:
         raise ValueError("MQAR query count per example differs from num_kv_pairs")
-    oracle_logits = mqar.MQARAnalyticalOracle(vocab_size)(x)
-    if mqar.compute_causal_accuracy(oracle_logits, y) != 1.0:
-        raise ValueError("MQAR analytical oracle is not 100% accurate")
+    oracle = mqar.MQARAnalyticalOracle(vocab_size, kv)
+    for i in range(0, x.shape[0], ORACLE_CHUNK_ROWS):  # the oracle builds rows x seq_len x vocab logits
+        if mqar.compute_causal_accuracy(oracle(x[i:i + ORACLE_CHUNK_ROWS]), y[i:i + ORACLE_CHUNK_ROWS]) != 1.0:
+            raise ValueError("MQAR analytical oracle is not 100% accurate")
     train_rows = {r.numpy().tobytes() for r in splits.train[0]}
     for name, (xs, _) in (("val", splits.val), ("test", splits.test)):
         leaked = sum(r.numpy().tobytes() in train_rows for r in xs)
@@ -113,6 +117,7 @@ def train_mqar_arm(arm: str, splits: MQARSplits, section: MQARSection, seed: int
     """Train and evaluate one arm. Never raises: a failure is returned as a status='failed' row."""
     recipe, (L, kv) = section.recipe, (splits.seq_len, splits.num_kv_pairs)
     use_amp, amp_dtype, precision = autocast_setting(device)
+    losses: List[torch.Tensor] = []
     row: Dict[str, Any] = {"experiment": "mqar", "arm": arm, "topology": None, "seed": seed, "seq_len": L,
                            "kv_pairs": kv, "lr": lr, **asdict(recipe), **asdict(section.shape), "steps_done": 0,
                            "precision": precision, "loss_impl": "standard_ce_on_logits", "eval_split": eval_split,
@@ -123,6 +128,10 @@ def train_mqar_arm(arm: str, splits: MQARSplits, section: MQARSection, seed: int
         model = build_arm(arm, section.shape, section.vocab_size, L).to(device)
         row.update(parameter_counts(model))
         optimizer, scheduler = build_optimizer(model, lr, recipe)
+        st, probe = section.stability, getattr(splits, eval_split)
+        probe = (probe[0][:st.probe_rows], probe[1][:st.probe_rows])
+        row["init_loss"] = evaluate_mqar(model, probe, kv, section, device)["loss"]  # Wortsman l0
+        losses, grad_norms = [], []
         x_train, y_train = splits.train
         order = torch.randperm(x_train.shape[0], generator=torch.Generator().manual_seed(seed))
         if device.type == "cuda":
@@ -136,7 +145,8 @@ def train_mqar_arm(arm: str, splits: MQARSplits, section: MQARSection, seed: int
             optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
                 loss = mqar.compute_causal_loss(model(x, use_cache=False).logits, y)  # labels pre-aligned: no shift
-            optimizer_step(model, loss, optimizer, scheduler, recipe, step)
+            grad_norms.append(optimizer_step(model, loss, optimizer, scheduler, recipe, step))
+            losses.append(loss.detach())  # kept on device: no extra host sync per step
             row["steps_done"] = step + 1
         if device.type == "cuda":
             torch.cuda.synchronize()
@@ -152,10 +162,17 @@ def train_mqar_arm(arm: str, splits: MQARSplits, section: MQARSection, seed: int
         row[f"{eval_split}_loss"], row[f"{eval_split}_acc"] = metrics.pop("loss"), metrics.pop("acc")
         row.update(metrics)
         row["inference_state_bytes_at_L"] = inference_state_bytes(model, L, section.vocab_size, device)
+        row.update(trained_model_stability(model, probe[0].to(device), st))
         row["status"] = "ok"
     except Exception as e:  # recorded in the results, never silently dropped
         row["error"] = f"{type(e).__name__}: {e}"[:300]
     finally:
+        if losses:  # also for diverged runs: the spikes before the failure are the evidence
+            loss_hist, norm_hist = torch.stack(losses).float().cpu(), torch.stack(grad_norms).float().cpu()
+            row.update({"loss_spike_score": spike_score(loss_hist.tolist(), st.spike_window, st.spike_n_std),
+                        "grad_spike_score": spike_score(norm_hist.tolist(), st.spike_window, st.spike_n_std),
+                        "grad_norm_max": norm_hist.max().item(), "grad_norm_final": norm_hist[-1].item(),
+                        "train_loss_final": loss_hist[-1].item()})
         if device.type == "cuda":
             torch.cuda.empty_cache()
     return row

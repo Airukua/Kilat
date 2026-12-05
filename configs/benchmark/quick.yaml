@@ -4,22 +4,32 @@ output: {directory: results/quick, github_repo: Airukua/Kilat}
 verdict: {reference_arm: macro_synergy, min_seeds: 3}
 
 mqar:
+  # Zoology MQAR data (100k train / 3k test, vocab 8192, power_a 0.01, random non-queries), 2 layers, wd 0.1.
+  # Exploratory only: ~1.3 epochs and one LR so it finishes on a free Colab T4 (Zoology trains 64 epochs).
   arms: [all_decay, all_mla, uniform_mixed, macro_synergy, llama_mha]
   arm_groups: {}
-  shape: {n_embd: 128, n_layer: 4, n_head: 4, ff_mult: 2.0, latent_ratio: 0.25, rope_fraction: 0.5,
+  shape: {n_embd: 128, n_layer: 2, n_head: 4, ff_mult: 2.0, latent_ratio: 0.25, rope_fraction: 0.5,
           init_scheme: width_scaled, ffn_mode: dense}
-  recipe: {steps: 1000, batch_size: 32, weight_decay: 0.01, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 0}
-  vocab_size: 256
-  grid: [[128, 8], [256, 8], [128, 16], [256, 16]]   # seq_len and kv_pairs varied independently
-  n_train: 32000
+  recipe: {steps: 2000, batch_size: 64, weight_decay: 0.1, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 200}
+  vocab_size: 8192
+  grid: [[64, 4], [128, 8], [256, 16], [256, 64]]
+  power_a: 0.01
+  random_non_queries: true
+  n_train: 100000
   n_val: 1000
-  n_test: 2000
+  n_test: 3000
   data_seed: 0
-  sweep_lrs: [0.003]      # quick: one LR, no sweep (notebook uses it directly)
+  sweep_lrs: [0.0021544347]   # one point of Zoology's logspace(-4, -2, 4); no sweep in the quick run
   sweep_seed: 0
   seeds: [0]
   distance_bins: [[1, 32], [33, 64], [65, 128], [129, 256]]
-  eval_chunk: 512
+  eval_chunk: 256
+  stability:              # kilat.benchmarking.stability; thresholds from the cited papers
+    spike_window: 1000      # OLMo 2 spike score: rolling window of previous values
+    spike_n_std: 7.0        # OLMo 2: >= 7 std from the rolling mean counts as a spike
+    massive_abs: 100.0      # Sun et al. 2024: |activation| > 100 ...
+    massive_ratio: 1000.0   # ... and >= 1000 x the median |activation| of its hidden state
+    probe_rows: 256         # eval rows for the initial loss l0 and the post-training probes
 
 time_to_quality: null
 

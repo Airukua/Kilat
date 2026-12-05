@@ -133,9 +133,11 @@ def compute_causal_loss(logits: torch.Tensor, labels: torch.Tensor) -> torch.Ten
 class MQARAnalyticalOracle(nn.Module):
     """Analytical non-parametric Oracle for MQAR verification (achieves 100% exact match)."""
 
-    def __init__(self, vocab_size: int):
+    def __init__(self, vocab_size: int, num_kv_pairs: Optional[int] = None):
         super().__init__()
         self.vocab_size = vocab_size
+        # Known context length; without it the context end is inferred, which random_non_queries filler can fool.
+        self.num_kv_pairs = num_kv_pairs
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:
         B, L = input_ids.shape
@@ -143,13 +145,16 @@ class MQARAnalyticalOracle(nn.Module):
         for b in range(B):
             row = input_ids[b].tolist()
             kv_map = {}
-            for i in range(0, L - 1, 2):
+            if self.num_kv_pairs is not None:
+                kv_map = {row[i]: row[i + 1] for i in range(0, 2 * self.num_kv_pairs, 2)}
+            for i in range(0, L - 1, 2) if self.num_kv_pairs is None else ():
                 k, v = row[i], row[i + 1]
                 if k > 0 and v > 0 and k < self.vocab_size // 2 and v >= self.vocab_size // 2:
                     kv_map[k] = v
                 else:
                     break
-            for t in range(L):
+            start = 0 if self.num_kv_pairs is None else 2 * self.num_kv_pairs
+            for t in range(start, L):
                 tok = row[t]
                 if tok in kv_map:
                     target_v = kv_map[tok]

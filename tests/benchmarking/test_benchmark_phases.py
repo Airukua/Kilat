@@ -117,6 +117,10 @@ def test_mqar_phase_end_to_end(tmp_path: Path) -> None:
                 assert (tmp_path / name).exists()
             assert len(result["results"]) == 3 * 2
             assert set(result["groups"]["pure_vs_mixed"].index) == {"DD", "macro_synergy"}
+        with And("stability metrics and Wortsman LR sensitivity are reported per arm"):
+            assert {"loss_spike_score", "grad_norm_max", "init_loss", "m_act_mean"} <= set(result["results"].columns)
+            assert set(result["stability"]["arm"]) == {"macro_synergy", "llama_mha", "DD"}
+            assert len(result["lr_sensitivity"]) == 3 and (result["lr_sensitivity"]["lr_sensitivity"] >= 0).all()
         with And("sweep=False requires exactly one configured LR"):
             with pytest.raises(ValueError, match="exactly one"):
                 run_mqar_phase(_run(tmp_path), sweep=False)
