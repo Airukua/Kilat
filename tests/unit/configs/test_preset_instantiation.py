@@ -1,7 +1,10 @@
 """BDD tests for KilatTransformer and KilatConfig preset instantiation."""
+from pathlib import Path
+
 import pytest
 import torch
 
+from kilat.configs.base import load_yaml_file
 from kilat.configs.model_config import KilatConfig
 from kilat.models.transformer import KilatTransformer
 from kilat.benchmarking.registry import build_model
@@ -92,3 +95,17 @@ class TestKilatPresets:
             if param.requires_grad:
                 assert param.grad is not None, f"Parameter {name} missing gradient!"
                 assert torch.isfinite(param.grad).all(), f"Parameter {name} has non-finite gradient!"
+
+
+_CONFIGS_DIR = Path(__file__).resolve().parents[3] / "configs"
+
+
+@pytest.mark.parametrize("yaml_path", sorted(_CONFIGS_DIR.glob("*.yaml")), ids=lambda p: p.name)
+def test_gpt2_tokenizer_configs_use_endoftext_special_ids(yaml_path):
+    """Special IDs must match the tokenizer: training data appends tokenizer.eos_token_id (GPT-2: 50256)."""
+    cfg = load_yaml_file(yaml_path)
+    tok = cfg.get("tokenizer") or {}
+    if "gpt2" not in (tok.get("tokenizer_type"), tok.get("tokenizer_name_or_path")):
+        pytest.skip("not a GPT-2 tokenizer config")
+    model = cfg["model"]
+    assert (model["pad_token_id"], model["bos_token_id"], model["eos_token_id"]) == (50256, 50256, 50256)

@@ -688,6 +688,14 @@ def convert_checkpoint_to_hf(
                 with open(special_tokens_map_path, "w", encoding="utf-8") as f:
                     json.dump(special_tokens_map, f, indent=2)
 
+            # Hub GPT-2 tokenizer ships model_max_length=1024; align to the trained context window.
+            context_len = getattr(config, "max_position_embeddings", None)
+            tokenizer_config_path = output_dir / TOKENIZER_CONFIG_NAME
+            if context_len is not None and tokenizer_config_path.exists():
+                tok_cfg = json.loads(tokenizer_config_path.read_text(encoding="utf-8"))
+                tok_cfg["model_max_length"] = int(context_len)
+                tokenizer_config_path.write_text(json.dumps(tok_cfg, indent=2), encoding="utf-8")
+
         # Step 7: Verify saved model
         logger.info("Verifying saved model...")
         try:

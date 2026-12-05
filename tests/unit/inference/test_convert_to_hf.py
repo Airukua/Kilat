@@ -3,6 +3,7 @@ Unit tests for Kilat checkpoint to Hugging Face converter.
 Follows BDD standards from UNIT_TESTING_STRUCTURE.md.
 """
 
+import json
 import tempfile
 from pathlib import Path
 import pytest
@@ -84,6 +85,35 @@ def test_convert_checkpoint_to_hf_execution():
                     with And("model.safetensors and config.json are created in HF output directory"):
                         assert (hf_out_dir / "model.safetensors").exists()
                         assert (hf_out_dir / "config.json").exists()
+
+
+def test_convert_aligns_tokenizer_max_length_and_special_ids():
+    with Scenario("Unit: HF Export Aligns Tokenizer model_max_length & Special Token IDs With Model Config"):
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            ckpt_dir = tmp_path / "ckpt"
+            out_dir = tmp_path / "out"
+
+            with Given("a checkpoint with a GPT-2 style tokenizer_config (1024) and a 64-token model"):
+                config = KilatConfig(
+                    vocab_size=128, n_embd=32, n_layer=1, n_head=2, ffn_mode="dense",
+                    max_position_embeddings=64, pad_token_id=127, bos_token_id=127, eos_token_id=127,
+                )
+                KilatTransformer(config).save_pretrained(str(ckpt_dir))
+                (ckpt_dir / "tokenizer_config.json").write_text(json.dumps({"model_max_length": 1024}))
+
+                with When("convert_checkpoint_to_hf exports the tokenizer"):
+                    res = convert_checkpoint_to_hf(ckpt_dir, out_dir, skip_validation=True)
+
+                    with Then("tokenizer model_max_length equals the model context window"):
+                        assert res["success"] is True
+                        tok_cfg = json.loads((out_dir / "tokenizer_config.json").read_text())
+                        assert tok_cfg["model_max_length"] == 64
+
+                    with And("config.json and generation_config.json carry the configured special IDs"):
+                        for name in ("config.json", "generation_config.json"):
+                            saved = json.loads((out_dir / name).read_text())
+                            assert (saved["bos_token_id"], saved["eos_token_id"], saved["pad_token_id"]) == (127, 127, 127)
 
 
 def test_converter_helpers_and_validation():
@@ -240,3 +270,74 @@ def test_converter_config_and_weight_priorities():
                     with Then("ConversionError is raised"):
                         with pytest.raises(ConversionError):
                             convert_checkpoint_to_hf(bad_dir, tmp_path / "bad_out")
+
+
+def test_hub_batched_left_and_right_padding_parity(tmp_path):
+    from transformers import AutoModelForCausalLM
+
+    with Given("an exported Hybrid Global Decay + Latent MLA + RoPE HF model"):
+        torch.manual_seed(7)
+        cfg = KilatConfig(
+            vocab_size=64,
+            n_embd=32,
+            n_layer=2,
+            n_head=4,
+            max_position_embeddings=64,
+            recall_ratio=0.5,
+            latent_dim=16,
+            use_rope=True,
+            rope_head_dim=8,
+            ffn_mode="moe",
+            num_experts=4,
+            active_experts=2,
+            num_shared_experts=1,
+            use_cache=False,
+        )
+        ckpt_dir = tmp_path / "ckpt"
+        ckpt_dir.mkdir()
+        src_model = KilatTransformer(cfg)
+        torch.save({"model_state_dict": src_model.state_dict()}, ckpt_dir / "training_state.pt")
+        cfg_file = tmp_path / "cfg.json"
+        cfg_file.write_text(json.dumps(cfg.to_dict()))
+        hf_dir = tmp_path / "hf_out"
+        convert_checkpoint_to_hf(
+            checkpoint_dir=str(ckpt_dir),
+            output_dir=str(hf_dir),
+            config_path=str(cfg_file),
+            use_safetensors=True,
+            skip_tokenizer=True,
+        )
+        model = AutoModelForCausalLM.from_pretrained(str(hf_dir), trust_remote_code=True).eval()
+        long_seq = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9]], dtype=torch.long)
+        short_seq = torch.tensor([[10, 11]], dtype=torch.long)
+
+        with torch.no_grad():
+            ref_long = model(long_seq, use_cache=False).logits[:, -1, :]
+            ref_short = model(short_seq, use_cache=True)
+            ref_short_logits = ref_short.logits[:, -1, :]
+            next_tok = torch.tensor([[12]], dtype=torch.long)
+            ref_next = model(next_tok, past_key_values=ref_short.past_key_values, use_cache=True).logits[:, -1, :]
+
+            with When("batched with left-padding and attention_mask"):
+                left_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9], [0, 0, 0, 0, 0, 0, 0, 10, 11]])
+                left_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 1, 1, 1], [0, 0, 0, 0, 0, 0, 0, 1, 1]])
+                left_out = model(left_ids, attention_mask=left_mask, use_cache=True)
+                left_next = model(
+                    torch.tensor([[12], [12]]),
+                    attention_mask=torch.cat([left_mask, torch.ones((2, 1), dtype=torch.long)], dim=1),
+                    past_key_values=left_out.past_key_values,
+                    use_cache=True,
+                )
+                with Then("both prompts and cached decode match unpadded outputs without NaNs"):
+                    assert torch.isfinite(left_out.logits).all()
+                    assert torch.allclose(left_out.logits[0, -1], ref_long[0], atol=1e-5, rtol=1e-4)
+                    assert torch.allclose(left_out.logits[1, -1], ref_short_logits[0], atol=1e-5, rtol=1e-4)
+                    assert torch.allclose(left_next.logits[1, -1], ref_next[0], atol=1e-5, rtol=1e-4)
+
+            with When("batched with right-padding and attention_mask"):
+                right_ids = torch.tensor([[1, 2, 3, 4, 5, 6, 7, 8, 9], [10, 11, 0, 0, 0, 0, 0, 0, 0]])
+                right_mask = torch.tensor([[1, 1, 1, 1, 1, 1, 1, 1, 1], [1, 1, 0, 0, 0, 0, 0, 0, 0]])
+                right_out = model(right_ids, attention_mask=right_mask, use_cache=False)
+                with Then("the last valid token matches the unpadded output"):
+                    assert torch.isfinite(right_out.logits).all()
+                    assert torch.allclose(right_out.logits[1, 1], ref_short_logits[0], atol=1e-5, rtol=1e-4)

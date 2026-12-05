@@ -244,17 +244,18 @@ def run_hf_chaos_suite(scenarios: str | Sequence[str] = "all") -> HFChaosSuiteRe
                 # Scenario 3: Extreme Adversarial Sampling Parameters
                 desc = "Extreme Adversarial Sampling Parameters"
                 try:
-                    params_to_test = [
+                    params_to_test: list[dict[str, Any]] = [
                         {"temperature": 0.0, "do_sample": False},
                         {"temperature": 4.0, "do_sample": True},
                         {"top_k": 1, "do_sample": True},
                         {"top_p": 0.01, "do_sample": True},
                         {"repetition_penalty": 2.0, "do_sample": False},
-                        {"max_new_tokens": 1},
-                        {"max_new_tokens": 16},
+                        dict(max_new_tokens=1),
+                        dict(max_new_tokens=16),
                     ]
                     for p in params_to_test:
-                        gen_out = hf_model.generate(prompt, **p)
+                        # Explicit length avoids transformers' default-max_length UserWarning.
+                        gen_out = hf_model.generate(prompt, **(dict(max_new_tokens=4) | p))
                         _require(bool(torch.all(gen_out >= 0).item()) and bool(torch.all(gen_out < cfg.vocab_size).item()), "Token out of bounds")
                         _require(bool(torch.isfinite(gen_out.float()).all().item()), "Non-finite token output")
 

@@ -5,10 +5,11 @@ evaluation by projecting hidden states against ``lm_head.weight`` in token
 chunks of size ``chunk_size`` and computing exact FP32/FP64 NLL, optional PaLM
 z-loss, and chunked analytical gradients in a single pass.
 
-On CUDA BF16/FP16 with Triton available, uses a fused in-place Triton CE kernel
+On CUDA BF16 with Triton available, uses a fused in-place Triton CE kernel
 with transparent 64-aligned vocab padding (zero ``state_dict`` / ``vocab_size``
 changes), preallocated reusable chunk buffers, and cuBLAS ``addmm(..., out_dtype=fp32)``
-weight-gradient accumulation on SM >= 8.0.
+weight-gradient accumulation on SM >= 8.0. FP16 autocast is promoted to an FP32
+loss region (see ``_resolve_loss_compute_dtype``).
 """
 from __future__ import annotations
 
@@ -39,6 +40,17 @@ def _can_use_addmm_fp32_out(device: torch.device, weight_dtype: torch.dtype, act
         return major >= 8
     except Exception:
         return False
+
+
+def _resolve_loss_compute_dtype(hidden: torch.Tensor) -> torch.dtype:
+    """AMP dtype for the loss region, with FP16 promoted to FP32.
+
+    Mean-reduced dlogits are ~1/(T*V) (~2e-8 at T=1024, V=50257), below half the
+    smallest FP16 subnormal, and GradScaler's scale is only applied in backward:
+    storing them in FP16 silently zeroes most head/embedding gradients.
+    """
+    dtype = resolve_amp_dtype(hidden)
+    return torch.float32 if dtype == torch.float16 else dtype
 
 
 if HAS_TRITON:
@@ -149,6 +161,33 @@ def _chunked_ce_forward_impl(
     torch.Tensor,
 ]:
     """Core functional implementation returning fresh tensors (custom_op & autograd safe)."""
+    # Operands are cast to compute_dtype explicitly; outer autocast must not re-cast them
+    # (would turn the FP16->FP32 promoted loss region back into FP16 matmuls).
+    with torch.autocast(hidden.device.type, enabled=False):
+        return _chunked_ce_forward_body(
+            hidden, weight, labels, ignore_index, z_loss_coef, chunk_size, compute_dtype, need_gx, need_gw
+        )
+
+
+def _chunked_ce_forward_body(
+    hidden: torch.Tensor,
+    weight: torch.Tensor,
+    labels: torch.Tensor,
+    ignore_index: int,
+    z_loss_coef: float,
+    chunk_size: int,
+    compute_dtype: torch.dtype,
+    need_gx: bool,
+    need_gw: bool,
+) -> Tuple[
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+    torch.Tensor,
+]:
     B, N, D = hidden.shape
     V = weight.shape[0]
     loss_dtype = torch.float64 if hidden.dtype == torch.float64 else torch.float32
@@ -341,7 +380,7 @@ class ChunkedLinearCrossEntropyFunction(torch.autograd.Function):
         z_loss_coef: float = 0.0,
         chunk_size: int = 4096,
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-        compute_dtype = resolve_amp_dtype(hidden)
+        compute_dtype = _resolve_loss_compute_dtype(hidden)
         need_gx = ctx.needs_input_grad[0]
         need_gw = ctx.needs_input_grad[1]
         ctx.hidden_dtype = hidden.dtype
@@ -485,7 +524,7 @@ def chunked_linear_cross_entropy(
     Returns ``(total_loss, ce_loss_det, z_loss_det, nll_sum_det, valid_tokens_det)``.
     """
     if _HAS_CUSTOM_OP:
-        compute_dtype = resolve_amp_dtype(hidden)
+        compute_dtype = _resolve_loss_compute_dtype(hidden)
         grad_enabled = torch.is_grad_enabled()
         need_gx = bool(grad_enabled and hidden.requires_grad)
         need_gw = bool(grad_enabled and weight.requires_grad)

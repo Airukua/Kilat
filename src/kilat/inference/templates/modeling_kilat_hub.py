@@ -421,6 +421,15 @@ class _HubRoPECache:
             self._dtype = dtype
         return self._cos[:, :, offset : offset + seq_len, :], self._sin[:, :, offset : offset + seq_len, :]
 
+    def get_for_positions(
+        self, position_ids: torch.Tensor, device: torch.device, dtype: torch.dtype
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        max_pos = int(position_ids.max().item()) + 1 if position_ids.numel() > 0 else 1
+        self.get(1, max_pos - 1, device, dtype)
+        if self._cos is None or self._sin is None:
+            raise RuntimeError("RoPE cache failed to initialize.")
+        return self._cos[0, 0][position_ids].unsqueeze(1), self._sin[0, 0][position_ids].unsqueeze(1)
+
 
 class LayerHybridCache(tuple):
     seq_len: int
@@ -456,6 +465,7 @@ def _fused_recall_attention(
     scale: float,
     past_seq_len: int,
     dropout_p: float = 0.0,
+    kv_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Decoupled-RoPE recall attention in one fused ``scaled_dot_product_attention`` call."""
     head_dim = q_sem.shape[-1]
@@ -471,13 +481,28 @@ def _fused_recall_attention(
         q = q * correction
 
     n_query = q.shape[2]
+    kv_len = k.shape[2]
     attn_mask: Optional[torch.Tensor] = None
     is_causal = False
-    if n_query > 1:
+    if kv_mask is not None:
+        key_mask = kv_mask[:, None, None, :]
+        if n_query > 1:
+            causal = torch.ones((1, 1, n_query, kv_len), dtype=torch.bool, device=q.device).tril(
+                diagonal=past_seq_len
+            )
+            attn_mask = causal & key_mask
+        else:
+            attn_mask = key_mask.expand(-1, -1, n_query, -1)
+        # Prevent all-False rows (left-pad query positions) from producing NaNs in softmax.
+        row_has_key = attn_mask.any(dim=-1)
+        if not bool(row_has_key.all()):
+            attn_mask = attn_mask.clone()
+            attn_mask[..., 0] = attn_mask[..., 0] | (~row_has_key)
+    elif n_query > 1:
         if past_seq_len == 0:
             is_causal = True
         else:
-            attn_mask = torch.ones((n_query, k.shape[2]), dtype=torch.bool, device=q.device).tril(
+            attn_mask = torch.ones((n_query, kv_len), dtype=torch.bool, device=q.device).tril(
                 diagonal=past_seq_len
             )
     out = F.scaled_dot_product_attention(
@@ -495,6 +520,7 @@ def _absorbed_recall_decode(
     k_rope: Optional[torch.Tensor],
     scale: float,
     past_seq_len: int,
+    kv_mask: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """Weight-absorbed MLA decode for ``N == 1`` without expanding ``kv_b_proj`` over ``kv_len``."""
     bsz, n_heads, _, head_dim = q_sem.shape
@@ -513,6 +539,7 @@ def _absorbed_recall_decode(
         scale=scale,
         past_seq_len=past_seq_len,
         dropout_p=0.0,
+        kv_mask=kv_mask,
     )
     return torch.einsum("bhsl,hdl->bhsd", out_latent, w_uv)
 
@@ -624,6 +651,7 @@ class KilatAttention(nn.Module):
         past_key_values: Optional[Any] = None,
         use_cache: bool = False,
         rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        kv_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[LayerHybridCache]]:
         B, N, C = x.shape
         past_global_state = past_key_values[0] if (past_key_values and len(past_key_values) > 0) else None
@@ -639,6 +667,7 @@ class KilatAttention(nn.Module):
 
         current_seq_len = past_seq_len + N
         has_cache = (past_seq_len > 0)
+        q_mask = kv_mask[:, -N:] if kv_mask is not None else None
 
         out_global = None
         new_global_state = None
@@ -649,7 +678,32 @@ class KilatAttention(nn.Module):
             compute_dtype = torch.float64 if v_g.dtype == torch.float64 else torch.float32
             lam = torch.sigmoid(self.log_lambda.to(compute_dtype))
 
-            if has_cache and past_global_state is not None:
+            if q_mask is not None:
+                lam_bc = lam.view(1, self.n_global_heads, 1)
+                V_up = v_g.view(B, N, self.n_global_heads, Dh).transpose(1, 2).to(compute_dtype)
+                if has_cache and past_global_state is not None:
+                    acc = past_global_state.to(compute_dtype)
+                    if past_decay_z is not None:
+                        z_cur = past_decay_z.to(compute_dtype)
+                    else:
+                        z_cur = compute_decay_normalizer_from_logit(
+                            self.log_lambda.to(compute_dtype), past_seq_len - 1
+                        ).view(1, self.n_global_heads, 1)
+                    if z_cur.shape[0] == 1 and B > 1:
+                        z_cur = z_cur.expand(B, -1, -1).clone()
+                else:
+                    acc = torch.zeros(B, self.n_global_heads, Dh, device=v_g.device, dtype=compute_dtype)
+                    z_cur = torch.zeros(B, self.n_global_heads, 1, device=v_g.device, dtype=compute_dtype)
+                steps = []
+                for j in range(N):
+                    m = q_mask[:, j].view(B, 1, 1)
+                    acc = torch.where(m, lam_bc * acc + V_up[:, :, j, :], acc)
+                    z_cur = torch.where(m, lam_bc * z_cur + 1.0, z_cur)
+                    steps.append((acc / z_cur.clamp_min(1e-12)).to(v_g.dtype))
+                out_global = torch.stack(steps, dim=2).transpose(1, 2).reshape(B, N, self.n_global_heads * Dh)
+                new_global_state = acc if use_cache else None
+                new_decay_z = z_cur if use_cache else None
+            elif has_cache and past_global_state is not None:
                 lam_bc = lam.view(1, self.n_global_heads, 1)
                 acc = past_global_state.to(compute_dtype)
                 if N == 1:
@@ -752,6 +806,7 @@ class KilatAttention(nn.Module):
                     k_rope=k_rope_rot,
                     scale=scale,
                     past_seq_len=past_seq_len,
+                    kv_mask=kv_mask,
                 ).transpose(1, 2).reshape(B, N, Hr * Dh)
             else:
                 kv_full = self.kv_b_proj(kv_combined)
@@ -766,6 +821,7 @@ class KilatAttention(nn.Module):
                     scale=scale,
                     past_seq_len=past_seq_len,
                     dropout_p=self.attn_drop if self.training else 0.0,
+                    kv_mask=kv_mask,
                 ).transpose(1, 2).reshape(B, N, Hr * Dh)
 
         h_global = self.o_proj_global(out_global) if (self.n_global_heads > 0 and self.o_proj_global is not None) else None
@@ -1038,17 +1094,59 @@ class Block(nn.Module):
         past_key_values: Optional[Any] = None,
         use_cache: bool = False,
         rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+        kv_mask: Optional[torch.Tensor] = None,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Any]]:
         attn_out, present_cache = self.attn(
             self.rms1(x),
             past_key_values=past_key_values,
             use_cache=use_cache,
             rope_cos_sin=rope_cos_sin,
+            kv_mask=kv_mask,
         )
         x = x + attn_out
         mlp_out, aux_loss = self.mlp(self.rms2(x))
         x = x + self.resid_drop(mlp_out)
         return x, aux_loss, present_cache
+
+
+def _prepare_padding_and_rope(
+    attention_mask: Optional[torch.Tensor],
+    past_key_values: Union[Tuple[Any, ...], List[Any]],
+    seq_len: int,
+    rope_cache: Optional[_HubRoPECache],
+    device: torch.device,
+    dtype: torch.dtype,
+) -> Tuple[Optional[torch.Tensor], Optional[Tuple[torch.Tensor, torch.Tensor]]]:
+    """Compute boolean KV mask and RoPE (cos, sin) aligned to valid token positions."""
+    past_seq_len = 0
+    for pkv in past_key_values:
+        if pkv is not None:
+            past_seq_len = int(getattr(pkv, "seq_len", 0))
+            if past_seq_len == 0 and len(pkv) > 1 and pkv[1] is not None:
+                past_seq_len = int(pkv[1].shape[1])
+            break
+
+    kv_mask: Optional[torch.Tensor] = None
+    if attention_mask is not None and not bool(attention_mask.all()):
+        mask_b = attention_mask.to(dtype=torch.bool, device=device)
+        total_len = past_seq_len + seq_len
+        if mask_b.shape[1] == total_len:
+            kv_mask = mask_b
+        elif mask_b.shape[1] == seq_len and past_seq_len > 0:
+            prefix = torch.ones((mask_b.shape[0], past_seq_len), dtype=torch.bool, device=device)
+            kv_mask = torch.cat([prefix, mask_b], dim=1)
+        else:
+            kv_mask = mask_b[:, -total_len:]
+
+    rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
+    if rope_cache is not None:
+        if kv_mask is not None:
+            pos_ids = (kv_mask.long().cumsum(dim=-1) - 1).clamp_min(0)[:, -seq_len:]
+            rope_cos_sin = rope_cache.get_for_positions(pos_ids, device, dtype)
+        else:
+            rope_cos_sin = rope_cache.get(seq_len, past_seq_len, device, dtype)
+
+    return kv_mask, rope_cos_sin
 
 
 # ============================================================================
@@ -1119,6 +1217,7 @@ class KilatModel(KilatPreTrainedModel):
     def forward(
         self,
         input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
         past_key_values: Optional[Tuple[Any, ...]] = None,
         use_cache: Optional[bool] = None,
         output_hidden_states: Optional[bool] = None,
@@ -1135,16 +1234,9 @@ class KilatModel(KilatPreTrainedModel):
         if past_key_values is None or not isinstance(past_key_values, (tuple, list)):
             past_key_values = [None] * len(self.layers)
 
-        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-        if self._rope_cache is not None:
-            past_seq_len = 0
-            for pkv in past_key_values:
-                if pkv is not None:
-                    past_seq_len = int(getattr(pkv, "seq_len", 0))
-                    if past_seq_len == 0 and len(pkv) > 1 and pkv[1] is not None:
-                        past_seq_len = int(pkv[1].shape[1])
-                    break
-            rope_cos_sin = self._rope_cache.get(x.shape[1], past_seq_len, x.device, x.dtype)
+        kv_mask, rope_cos_sin = _prepare_padding_and_rope(
+            attention_mask, past_key_values, x.shape[1], self._rope_cache, x.device, x.dtype
+        )
 
         present_key_values = [] if use_cache else None
         hidden_states = () if output_hidden_states else None
@@ -1163,6 +1255,7 @@ class KilatModel(KilatPreTrainedModel):
                     past_key_values[i],
                     use_cache,
                     rope_cos_sin,
+                    kv_mask,
                     use_reentrant=False,
                 )
             else:
@@ -1171,6 +1264,7 @@ class KilatModel(KilatPreTrainedModel):
                     past_key_values=past_key_values[i],
                     use_cache=use_cache,
                     rope_cos_sin=rope_cos_sin,
+                    kv_mask=kv_mask,
                 )
 
             if use_cache:
@@ -1285,12 +1379,15 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
             new_g = g_state.index_select(0, beam_idx) if g_state is not None else None
             new_kv = lat_kv.index_select(0, beam_idx) if lat_kv is not None else None
             new_rk = rope_k.index_select(0, beam_idx) if rope_k is not None else None
+            dz = getattr(layer_cache, "decay_z", None)
+            if dz is not None and dz.shape[0] > 1:
+                dz = dz.index_select(0, beam_idx)
             reordered.append(
                 LayerHybridCache(
                     (new_g, new_kv, new_rk),
                     seq_len=layer_cache.seq_len,
                     rope_is_rotated=True,
-                    decay_z=getattr(layer_cache, "decay_z", None),
+                    decay_z=dz,
                 )
             )
         return tuple(reordered)
@@ -1298,6 +1395,7 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
     def forward(
         self,
         input_ids: torch.Tensor,
+        attention_mask: Optional[torch.Tensor] = None,
         labels: Optional[torch.Tensor] = None,
         past_key_values: Optional[Tuple[Any, ...]] = None,
         use_cache: Optional[bool] = None,
@@ -1315,16 +1413,9 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
         if past_key_values is None or not isinstance(past_key_values, (tuple, list)):
             past_key_values = [None] * len(self.layers)
 
-        rope_cos_sin: Optional[Tuple[torch.Tensor, torch.Tensor]] = None
-        if self._rope_cache is not None:
-            past_seq_len = 0
-            for pkv in past_key_values:
-                if pkv is not None:
-                    past_seq_len = int(getattr(pkv, "seq_len", 0))
-                    if past_seq_len == 0 and len(pkv) > 1 and pkv[1] is not None:
-                        past_seq_len = int(pkv[1].shape[1])
-                    break
-            rope_cos_sin = self._rope_cache.get(x.shape[1], past_seq_len, x.device, x.dtype)
+        kv_mask, rope_cos_sin = _prepare_padding_and_rope(
+            attention_mask, past_key_values, x.shape[1], self._rope_cache, x.device, x.dtype
+        )
 
         present_key_values = [] if use_cache else None
         hidden_states = () if output_hidden_states else None
@@ -1345,6 +1436,7 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
                     past_key_values[i],
                     use_cache,
                     rope_cos_sin,
+                    kv_mask,
                     use_reentrant=False,
                 )
             else:
@@ -1353,6 +1445,7 @@ class KilatForCausalLM(KilatPreTrainedModel, GenerationMixin):
                     past_key_values=past_key_values[i],
                     use_cache=use_cache,
                     rope_cos_sin=rope_cos_sin,
+                    kv_mask=kv_mask,
                 )
 
             if layer_aux_loss is not None:

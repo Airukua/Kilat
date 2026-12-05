@@ -114,6 +114,31 @@ def test_chunked_linear_cross_entropy_parity_and_guards():
                     assert w_empty.grad is not None and torch.isfinite(w_empty.grad).all()
 
 
+def test_chunked_linear_cross_entropy_fp16_autocast_does_not_underflow_weight_grads():
+    with Scenario("Unit: FP16 Autocast Chunked CE Keeps ~1/(T*V) dlogits Instead of Rounding Them to Zero"):
+        with Given("T=1024 targets, V=50257 (dlogits ~1.9e-8 < half the smallest FP16 subnormal), FP32 params"):
+            T, D, V = 1024, 16, 50257
+
+            def grads(fp16_autocast: bool) -> torch.Tensor:
+                torch.manual_seed(22)
+                h = torch.randn(1, T + 1, D, requires_grad=True)
+                w = (torch.randn(V, D) * 0.02).requires_grad_(True)
+                y = torch.randint(V, (1, T + 1))
+                with torch.autocast("cpu", dtype=torch.float16, enabled=fp16_autocast):
+                    loss, *_ = chunked_linear_cross_entropy(h, w, y, chunk_size=128)
+                (loss * 65536.0).backward()  # GradScaler-style static scale
+                assert w.grad is not None
+                return w.grad / 65536.0
+
+            with When("computing dWeight under FP16 autocast and in plain FP32"):
+                g_ref = grads(False)
+                g_fp16 = grads(True)
+
+                with Then("no weight gradient is exactly zero and dWeight matches FP32"):
+                    assert (g_fp16 == 0).float().mean().item() < 1e-4
+                    assert ((g_fp16 - g_ref).norm() / g_ref.norm()).item() < 1e-3
+
+
 def test_transformer_return_logits_false_and_rope_cache_non_persistent():
     with Scenario("Unit: KilatTransformer return_logits=False Matches Standard Loss and Preserves Exact state_dict"):
         with Given("a 50/50 Macro-Synergy DeepSeekMoE KilatTransformer with RoPE and bias_update_speed=0.005"):

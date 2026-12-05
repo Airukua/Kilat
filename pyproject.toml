@@ -162,6 +162,7 @@ ignore_missing_imports = true
 [tool.pytest.ini_options]
 addopts = "-s -q"
 filterwarnings = [
+    "error",  # CLAUDE.md: test suite must have 0 warnings; later entries are the allowed exceptions
     "ignore::UserWarning:torch.utils.data.dataloader",
     "ignore:.*pin_memory.*:UserWarning",
     "ignore:.*Tokenizer vocabulary could not be resolved.*:UserWarning",
