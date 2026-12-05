@@ -12,9 +12,12 @@ models:
   # Mixtral = public sparse MoE. max_position_embeddings is raised by memory_scaling to its longest length.
   kilat_dense:
     family: kilat
-    config: {vocab_size: 50257, n_embd: 768, n_layer: 12, n_head: 12, max_position_embeddings: 2048,
+    config: &kilat_dense {vocab_size: 50257, n_embd: 768, n_layer: 12, n_head: 12, max_position_embeddings: 2048,
              recall_ratio: 0.5, recall_pattern: macro_synergy, latent_dim: 192, use_rope: true, rope_head_dim: 32,
              ffn_mode: dense, ff_mult: 2.6666666667, tie_word_embeddings: true, use_cache: false}
+  kilat_micro:  # Micro-Synergy: every layer 50/50 Decay/MLA heads; won proven_quick TTQ by ~0.17 NLL over macro
+    family: kilat
+    config: {<<: *kilat_dense, recall_pattern: uniform}
   gpt2:
     family: gpt2
     config: {vocab_size: 50257, n_embd: 768, n_layer: 12, n_head: 12, max_position_embeddings: 2048,
@@ -42,7 +45,7 @@ time_to_quality:
   # Common tokenizer and data for every model (John6666 sec. 6). Per-model LR sweep on val with one seed, then
   # 3 seeds at each model's best LR scored on a disjoint test split. 3000 x 64 x 1024 = 197M tokens per run.
   # LR grid brackets GPT-3's 6e-4 for 125M (Brown et al. 2020, Table 2.1) by factors of 2.
-  models: [kilat_dense, gpt2, llama3]
+  models: [kilat_dense, kilat_micro, gpt2, llama3]
   recipe: {steps: 3000, batch_size: 64, weight_decay: 0.1, grad_clip: 1.0, lr_floor_ratio: 0.1, warmup_steps: 150}
   sweep_lrs: [0.0003, 0.0006, 0.0012, 0.0024]
   sweep_seed: 0

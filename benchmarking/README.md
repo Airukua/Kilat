@@ -23,8 +23,8 @@ Goal: fair, reproducible evidence — not to make Kilat win.
 ## Full benchmark: models (`full.yaml` → `models`)
 
 All ~124M width (GPT-2 small), vocab 50257, tied embeddings, no dropout:
-`kilat_dense` (Macro-Synergy, dense FFN), `gpt2`, `llama3`, `kilat_moe` (8 experts, top-2 + 1 shared) and
-`mixtral` (8 experts, top-2). Time-to-quality compares the dense models (`kilat_dense`, `gpt2`, `llama3`):
+`kilat_dense` (Macro-Synergy, dense FFN), `kilat_micro` (same, Micro-Synergy: 50/50 heads per layer), `gpt2`, `llama3`, `kilat_moe` (8 experts, top-2 + 1 shared) and
+`mixtral` (8 experts, top-2). Time-to-quality compares the dense models (`kilat_dense`, `kilat_micro`, `gpt2`, `llama3`):
 each model gets its own LR from a sweep on val (one seed), then 3 seeds at that LR are scored on a disjoint
 test split. CE and memory phases cover all five.
 
