@@ -1,15 +1,14 @@
-"""Shared validation benchmarks (4-cell loss ablation, MQAR Macro-Synergy, Time-to-Quality)."""
+"""Deep validation benchmarks: 4-cell loss ablation, multi-task capability (vs Llama), KV-cache scaling, Time-to-Quality."""
 from __future__ import annotations
 
 import math
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
-import torch.nn.functional as F
 from transformers import LlamaConfig, LlamaForCausalLM, MixtralConfig, MixtralForCausalLM
 
-from kilat.benchmarking.tasks import mqar
+from kilat.benchmarking.tasks import induction_heads, mqar, selective_copying
 from kilat.configs.model_config import KilatConfig
 from kilat.models.kernels.chunked_ce import chunked_linear_cross_entropy
 from kilat.models.transformer import KilatTransformer
@@ -20,9 +19,7 @@ def _sync_cuda() -> None:
         torch.cuda.synchronize()
 
 
-def _build_4cell_models(
-    vocab_size: int = 50257,
-) -> Dict[str, Tuple[str, Any]]:
+def _build_4cell_models(vocab_size: int = 50257) -> Dict[str, Tuple[str, Callable[[], Any]]]:
     """Return constructors for matched Dense & MoE Kilat vs HF models."""
     return {
         "Kilat Dense": (
@@ -201,99 +198,267 @@ def run_4cell_benchmark(
     return results
 
 
-def run_mqar_ablation(
-    steps: int = 300,
+def _build_capability_model(
+    variant: str,
+    vocab_size: int,
+    max_seq_len: int,
+    n_embd: int,
+    n_layer: int,
+    n_head: int,
+) -> Any:
+    """Construct matched-size capability baselines including Standard Transformer (HF Llama)."""
+    if variant == "hf_llama_mha":
+        return LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=vocab_size,
+                hidden_size=n_embd,
+                intermediate_size=n_embd * 2,
+                num_hidden_layers=n_layer,
+                num_attention_heads=n_head,
+                num_key_value_heads=n_head,
+                max_position_embeddings=max_seq_len,
+                tie_word_embeddings=False,
+                use_cache=False,
+            )
+        )
+    ratio, pattern = {
+        "all_decay": (0.0, "uniform"),
+        "all_mla": (1.0, "uniform"),
+        "uniform_mixed": (0.5, "uniform"),
+        "macro_synergy": (0.5, "macro_synergy"),
+    }[variant]
+    return KilatTransformer(
+        KilatConfig(
+            vocab_size=vocab_size,
+            n_embd=n_embd,
+            n_layer=n_layer,
+            n_head=n_head,
+            max_position_embeddings=max_seq_len,
+            recall_ratio=ratio,
+            recall_pattern=pattern,
+            latent_dim=n_embd // 4,
+            use_rope=True,
+            rope_head_dim=n_embd // n_head // 2,
+            ffn_mode="dense",
+            ff_mult=2.0,
+            init_scheme="width_scaled",
+            tie_word_embeddings=False,
+            use_cache=False,
+        )
+    )
+
+
+def _kv_bytes_per_token(variant: str, n_embd: int, n_layer: int, bytes_per_elem: int = 2) -> int:
+    """Analytical per-token KV-cache bytes (excludes O(1) recurrent state)."""
+    if variant == "hf_llama_mha":
+        return 2 * n_layer * n_embd * bytes_per_elem
+    if variant == "all_decay":
+        return 0
+    latent_dim = n_embd // 4
+    rope_dim = (n_embd // 4) // 2  # assumes n_head=4
+    active_mla_layers = n_layer if variant == "all_mla" else (n_layer // 2 if variant == "macro_synergy" else n_layer)
+    return active_mla_layers * (latent_dim + rope_dim) * bytes_per_elem
+
+
+def run_capability_suite(
+    steps: int = 2000,
+    eval_every: int = 200,
     batch_size: int = 32,
     n_embd: int = 128,
     n_layer: int = 4,
     n_head: int = 4,
+    lr: float = 2e-3,
     seed: int = 42,
 ) -> List[Dict[str, Any]]:
-    """Compare All-Decay, All-MLA, Uniform Mixed, and Macro-Synergy across MQAR length/pairs."""
+    """Train HF Llama (MHA), All-MLA, Macro-Synergy, Uniform Mixed, and All-Decay to convergence
+    across 3 synthetic capability tasks: MQAR (2 difficulties), Induction Heads, and Selective Copying.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    variants = [
-        ("all_decay", 0.0, "uniform"),
-        ("all_mla", 1.0, "uniform"),
-        ("uniform_mixed", 0.5, "uniform"),
-        ("macro_synergy", 0.5, "macro_synergy"),
-    ]
-    shapes = [(128, 8), (256, 8), (128, 16), (256, 16)]
+    variants = ["hf_llama_mha", "all_mla", "macro_synergy", "uniform_mixed", "all_decay"]
+
+    def _make_tasks() -> List[Tuple[str, int, int, Callable[[int], Tuple[torch.Tensor, torch.Tensor]], Any]]:
+        mqar_easy = mqar.MQARConfig(seq_len=128, vocab_size=256, num_kv_pairs=8, batch_size=batch_size)
+        mqar_hard = mqar.MQARConfig(seq_len=256, vocab_size=256, num_kv_pairs=16, batch_size=batch_size)
+        ind_cfg = induction_heads.InductionHeadsConfig(seq_len=128, vocab_size=64, batch_size=batch_size)
+        sel_cfg = selective_copying.SelectiveCopyingConfig(seq_len=128, vocab_size=32, num_data_tokens=8, batch_size=batch_size)
+
+        def _gen_ind(s: int) -> Tuple[torch.Tensor, torch.Tensor]:
+            g = torch.Generator().manual_seed(s)
+            return induction_heads.generate_batch(ind_cfg, device=str(device), generator=g)
+
+        def _gen_sel(s: int) -> Tuple[torch.Tensor, torch.Tensor]:
+            g = torch.Generator().manual_seed(s)
+            return selective_copying.generate_batch(sel_cfg, device=str(device), generator=g)
+
+        return [
+            ("MQAR (L=128, KV=8)", 256, 128, lambda s: mqar.generate_dataset(mqar_easy, batch_size * 64, s), mqar),
+            ("MQAR (L=256, KV=16)", 256, 256, lambda s: mqar.generate_dataset(mqar_hard, batch_size * 64, s), mqar),
+            ("Induction Heads (L=128)", 64, 128, _gen_ind, induction_heads),
+            ("Selective Copying (L=128, K=8)", 32, 128, _gen_sel, selective_copying),
+        ]
+
     rows: List[Dict[str, Any]] = []
+    for task_name, vocab_sz, max_len, gen_fn, task_mod in _make_tasks():
+        if task_mod is mqar:
+            tr_x, tr_y = gen_fn(seed)
+            va_x, va_y = gen_fn(seed + 999)
+            tr_x, tr_y, va_x, va_y = tr_x.to(device), tr_y.to(device), va_x.to(device), va_y.to(device)
+        else:
+            va_x, va_y = gen_fn(seed + 999)
 
-    for seq_len, num_pairs in shapes:
-        mcfg = mqar.MQARConfig(seq_len=seq_len, vocab_size=256, num_kv_pairs=num_pairs, batch_size=batch_size)
-        train_x, train_y = mqar.generate_dataset(mcfg, num_examples=batch_size * 32, seed=seed)
-        val_x, val_y = mqar.generate_dataset(mcfg, num_examples=batch_size * 8, seed=seed + 999)
-        train_x, train_y = train_x.to(device), train_y.to(device)
-        val_x, val_y = val_x.to(device), val_y.to(device)
-
-        for vname, ratio, pattern in variants:
+        for variant in variants:
             torch.manual_seed(seed)
-            kcfg = KilatConfig(
-                vocab_size=256,
-                n_embd=n_embd,
-                n_layer=n_layer,
-                n_head=n_head,
-                max_position_embeddings=max(256, seq_len),
-                recall_ratio=ratio,
-                recall_pattern=pattern,
-                latent_dim=n_embd // 4,
-                use_rope=True,
-                rope_head_dim=n_embd // n_head // 2,
-                ffn_mode="dense",
-                ff_mult=2.0,
-                init_scheme="width_scaled",
-                tie_word_embeddings=False,
-                use_cache=False,
-            )
-            model = KilatTransformer(kcfg).to(device)
-            opt = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=0.01)
+            if device.type == "cuda":
+                torch.cuda.manual_seed_all(seed)
+            model = _build_capability_model(variant, vocab_sz, max_len, n_embd, n_layer, n_head).to(device)
+            opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=0.01)
+            sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=steps, eta_min=lr * 0.05)
 
-            model.train()
+            peak_acc = 0.0
+            final_acc = 0.0
+            final_loss = 0.0
+            steps_to_95: Optional[int] = None
+
             t0 = time.perf_counter()
-            for step in range(steps):
-                idx = (step * batch_size) % train_x.shape[0]
-                bx = train_x[idx : idx + batch_size]
-                by = train_y[idx : idx + batch_size]
+            for step in range(1, steps + 1):
+                model.train()
+                if task_mod is mqar:
+                    idx = ((step - 1) * batch_size) % tr_x.shape[0]
+                    bx, by = tr_x[idx : idx + batch_size], tr_y[idx : idx + batch_size]
+                else:
+                    bx, by = gen_fn(seed + step)
+
                 opt.zero_grad(set_to_none=True)
                 logits = model(bx, use_cache=False).logits
-                loss = mqar.compute_causal_loss(logits, by)
+                loss = task_mod.compute_causal_loss(logits, by)
                 loss.backward()
+                torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
                 opt.step()
+                sched.step()
+
+                if step % eval_every == 0 or step == steps:
+                    model.eval()
+                    with torch.no_grad():
+                        v_logits = model(va_x, use_cache=False).logits
+                        final_loss = float(task_mod.compute_causal_loss(v_logits, va_y).item())
+                        final_acc = float(task_mod.compute_causal_accuracy(v_logits, va_y)) * 100.0
+                        peak_acc = max(peak_acc, final_acc)
+                        if steps_to_95 is None and final_acc >= 95.0:
+                            steps_to_95 = step
+
             _sync_cuda()
             elapsed = time.perf_counter() - t0
-
-            model.eval()
-            with torch.no_grad():
-                v_logits = model(val_x, use_cache=False).logits
-                v_loss = float(mqar.compute_causal_loss(v_logits, val_y).item())
-                v_acc = float(mqar.compute_causal_accuracy(v_logits, val_y))
-
             rows.append(
                 {
-                    "task": f"L={seq_len}, KV={num_pairs}",
-                    "variant": vname,
-                    "val_acc": round(v_acc * 100.0, 2),
-                    "val_loss": round(v_loss, 4),
+                    "task": task_name,
+                    "variant": variant,
+                    "final_acc_%": round(final_acc, 2),
+                    "peak_acc_%": round(peak_acc, 2),
+                    "steps_to_95%": steps_to_95 if steps_to_95 is not None else "-",
+                    "val_loss": round(final_loss, 4),
+                    "kv_B_per_tok": _kv_bytes_per_token(variant, n_embd, n_layer),
                     "time_s": round(elapsed, 2),
                 }
             )
-            del model, opt
+            del model, opt, sched
             if device.type == "cuda":
                 torch.cuda.empty_cache()
 
     return rows
 
 
+def _cache_bytes(past_kv: Any) -> int:
+    total = 0
+    if isinstance(past_kv, (tuple, list)):
+        for item in past_kv:
+            total += _cache_bytes(item)
+    elif torch.is_tensor(past_kv):
+        total += past_kv.numel() * past_kv.element_size()
+    elif hasattr(past_kv, "layers"):  # transformers >= 5.x DynamicCache
+        for layer in past_kv.layers:
+            for attr in ("keys", "values"):
+                t = getattr(layer, attr, None)
+                if torch.is_tensor(t):
+                    total += t.numel() * t.element_size()
+    elif hasattr(past_kv, "key_cache"):  # transformers 4.x DynamicCache
+        for k, v in zip(past_kv.key_cache, past_kv.value_cache):
+            total += k.numel() * k.element_size() + v.numel() * v.element_size()
+    return total
+
+
+def run_kv_cache_scaling(seq_lens: Tuple[int, ...] = (512, 1024, 2048, 4096)) -> List[Dict[str, Any]]:
+    """Measure real inference KV-cache + recurrent state footprint across sequence lengths (B=1, BF16)."""
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
+    models = {
+        "Kilat Dense (Macro-Synergy)": lambda L: KilatTransformer(
+            KilatConfig(
+                vocab_size=50257,
+                n_embd=768,
+                n_layer=12,
+                n_head=12,
+                max_position_embeddings=max(seq_lens),
+                recall_ratio=0.5,
+                recall_pattern="macro_synergy",
+                latent_dim=192,
+                use_rope=True,
+                rope_head_dim=32,
+                ffn_mode="dense",
+                ff_mult=8.0 / 3.0,
+                use_cache=True,
+            )
+        ),
+        "HF Llama (GQA-4)": lambda L: LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=50257,
+                hidden_size=768,
+                intermediate_size=2048,
+                num_hidden_layers=12,
+                num_attention_heads=12,
+                num_key_value_heads=4,
+                max_position_embeddings=max(seq_lens),
+                use_cache=True,
+            )
+        ),
+        "HF Llama (MHA-12)": lambda L: LlamaForCausalLM(
+            LlamaConfig(
+                vocab_size=50257,
+                hidden_size=768,
+                intermediate_size=2048,
+                num_hidden_layers=12,
+                num_attention_heads=12,
+                num_key_value_heads=12,
+                max_position_embeddings=max(seq_lens),
+                use_cache=True,
+            )
+        ),
+    }
+
+    rows: List[Dict[str, Any]] = []
+    for name, builder in models.items():
+        model = builder(max(seq_lens)).to(device=device, dtype=dtype).eval()
+        for L in seq_lens:
+            ids = torch.randint(0, 50257, (1, L), device=device)
+            with torch.no_grad():
+                out = model(ids, use_cache=True)
+            kv_mb = _cache_bytes(out.past_key_values) / (1024**2)
+            rows.append({"model": name, "seq_len": L, "cache_MiB": round(kv_mb, 2)})
+            del out, ids
+        del model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    return rows
+
+
 def run_time_to_quality(
-    steps: int = 200,
-    eval_every: int = 50,
+    steps: int = 400,
+    eval_every: int = 100,
     batch_size: int = 4,
     seq_len: int = 1024,
     use_real_fineweb: bool = True,
     seed: int = 42,
 ) -> List[Dict[str, Any]]:
-    """Compare validation NLL vs tokens & elapsed GPU time on paired data (Kilat Dense vs HF Llama)."""
+    """Compare validation NLL vs tokens & elapsed GPU time on paired FineWeb-Edu stream."""
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     amp_dtype = torch.bfloat16 if (device.type == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
 
@@ -333,7 +498,7 @@ def run_time_to_quality(
     builders = _build_4cell_models()
     curve: List[Dict[str, Any]] = []
 
-    for name in ("Kilat Dense", "HF Llama"):
+    for name in ("Kilat Dense", "HF Llama", "Kilat MoE", "HF Mixtral"):
         family, builder = builders[name]
         torch.manual_seed(seed)
         if device.type == "cuda":

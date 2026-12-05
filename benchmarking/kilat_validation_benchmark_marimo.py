@@ -21,12 +21,12 @@ def _():
 
     mo.md(
         """
-        # ⚡ Kilat Validation Benchmarks (Molab / GPU)
+        # ⚡ Kilat Deep Validation Benchmarks (Molab / GPU)
 
-        Reproducible benchmark suite addressing independent community review:
         1. **4-Cell Benchmark:** `Kilat (Dense / MoE)` vs `HF (Llama / Mixtral)` × (`Standard CE` vs `Chunked CE`)
-        2. **Macro-Synergy & MQAR Ablation:** `All-Decay`, `All-MLA`, `Uniform Mixed`, `Macro-Synergy` across `(L=128/256, KV=8/16)`
-        3. **Time-to-Quality Curve:** Validation NLL vs Tokens & Elapsed GPU Seconds on matched FineWeb-Edu stream
+        2. **Multi-Task Capability Suite (vs Standard Transformer `HF Llama`):** `MQAR (L=128/256)`, `Induction Heads`, `Selective Copying` trained to convergence (`steps=2000`, Cosine LR) + `kv_B_per_tok`
+        3. **KV-Cache Scaling:** Measured inference cache MiB across `L=512..4096` (`Kilat Dense` vs `HF Llama GQA-4` vs `MHA-12`)
+        4. **Time-to-Quality Curve:** Validation NLL vs Tokens & Elapsed GPU Seconds (`Kilat Dense/MoE` vs `HF Llama/Mixtral`)
         """
     )
     return (mo,)
@@ -52,11 +52,22 @@ def _(mo):
     if str(bench_file.parent.resolve()) not in sys.path:
         sys.path.insert(0, str(bench_file.parent.resolve()))
 
-    from kilat_benchmarks import run_4cell_benchmark, run_mqar_ablation, run_time_to_quality
+    from kilat_benchmarks import (
+        run_4cell_benchmark,
+        run_capability_suite,
+        run_kv_cache_scaling,
+        run_time_to_quality,
+    )
 
     gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "CPU"
     mo.md(f"**Device:** `{gpu_name}` | **PyTorch:** `{torch.__version__}`")
-    return run_4cell_benchmark, run_mqar_ablation, run_time_to_quality, torch
+    return (
+        run_4cell_benchmark,
+        run_capability_suite,
+        run_kv_cache_scaling,
+        run_time_to_quality,
+        torch,
+    )
 
 
 @app.cell
@@ -65,28 +76,30 @@ def _(mo):
     seq_ui = mo.ui.dropdown(options={"N=512": 512, "N=1024": 1024, "N=2048": 2048}, value="N=2048", label="4-Cell SeqLen")
     dtype_ui = mo.ui.dropdown(options=["bf16", "fp16"], value="bf16", label="AMP Dtype")
     compile_ui = mo.ui.checkbox(value=False, label="torch.compile")
-    run_4cell_btn = mo.ui.run_button(label="▶ Run 4-Cell Benchmark")
+    run_4cell_btn = mo.ui.run_button(label="▶ 1. Run 4-Cell Benchmark")
 
-    mqar_steps_ui = mo.ui.number(value=300, start=50, stop=2000, step=50, label="MQAR Steps")
-    run_mqar_btn = mo.ui.run_button(label="▶ Run MQAR Ablation")
+    cap_steps_ui = mo.ui.number(value=2000, start=500, stop=5000, step=250, label="Capability Steps (Cosine LR)")
+    run_cap_btn = mo.ui.run_button(label="▶ 2. Run Capability Suite (vs Llama)")
+    run_kv_btn = mo.ui.run_button(label="▶ 3. Run KV-Cache Scaling")
 
-    ttq_steps_ui = mo.ui.number(value=200, start=50, stop=2000, step=50, label="Time-to-Quality Steps")
-    run_ttq_btn = mo.ui.run_button(label="▶ Run Time-to-Quality")
+    ttq_steps_ui = mo.ui.number(value=400, start=100, stop=2000, step=100, label="Time-to-Quality Steps")
+    run_ttq_btn = mo.ui.run_button(label="▶ 4. Run Time-to-Quality")
 
     mo.vstack(
         [
             mo.hstack([batch_ui, seq_ui, dtype_ui, compile_ui, run_4cell_btn], justify="start"),
-            mo.hstack([mqar_steps_ui, run_mqar_btn], justify="start"),
+            mo.hstack([cap_steps_ui, run_cap_btn, run_kv_btn], justify="start"),
             mo.hstack([ttq_steps_ui, run_ttq_btn], justify="start"),
         ]
     )
     return (
         batch_ui,
+        cap_steps_ui,
         compile_ui,
         dtype_ui,
-        mqar_steps_ui,
         run_4cell_btn,
-        run_mqar_btn,
+        run_cap_btn,
+        run_kv_btn,
         run_ttq_btn,
         seq_ui,
         ttq_steps_ui,
@@ -95,7 +108,7 @@ def _(mo):
 
 @app.cell
 def _(batch_ui, compile_ui, dtype_ui, mo, run_4cell_benchmark, run_4cell_btn, seq_ui):
-    mo.stop(not run_4cell_btn.value, mo.md("*Click **▶ Run 4-Cell Benchmark** to run.*"))
+    mo.stop(not run_4cell_btn.value, mo.md("*Click **▶ 1. Run 4-Cell Benchmark** to run.*"))
     _rows = run_4cell_benchmark(
         batch_size=int(batch_ui.value),
         seq_len=int(seq_ui.value),
@@ -107,18 +120,26 @@ def _(batch_ui, compile_ui, dtype_ui, mo, run_4cell_benchmark, run_4cell_btn, se
 
 
 @app.cell
-def _(mo, mqar_steps_ui, run_mqar_ablation, run_mqar_btn):
-    mo.stop(not run_mqar_btn.value, mo.md("*Click **▶ Run MQAR Ablation** to run.*"))
-    _rows = run_mqar_ablation(steps=int(mqar_steps_ui.value))
-    mo.ui.table(_rows, label="2. Macro-Synergy & MQAR Ablation Results")
+def _(cap_steps_ui, mo, run_cap_btn, run_capability_suite):
+    mo.stop(not run_cap_btn.value, mo.md("*Click **▶ 2. Run Capability Suite (vs Llama)** to run.*"))
+    _rows = run_capability_suite(steps=int(cap_steps_ui.value))
+    mo.ui.table(_rows, label="2. Multi-Task Capability Suite (MQAR, Induction Heads, Selective Copying)")
+    return
+
+
+@app.cell
+def _(mo, run_kv_btn, run_kv_cache_scaling):
+    mo.stop(not run_kv_btn.value, mo.md("*Click **▶ 3. Run KV-Cache Scaling** to run.*"))
+    _rows = run_kv_cache_scaling()
+    mo.ui.table(_rows, label="3. Inference KV-Cache & State Scaling (MiB, B=1, BF16)")
     return
 
 
 @app.cell
 def _(mo, run_time_to_quality, run_ttq_btn, ttq_steps_ui):
-    mo.stop(not run_ttq_btn.value, mo.md("*Click **▶ Run Time-to-Quality** to run.*"))
+    mo.stop(not run_ttq_btn.value, mo.md("*Click **▶ 4. Run Time-to-Quality** to run.*"))
     _rows = run_time_to_quality(steps=int(ttq_steps_ui.value))
-    mo.ui.table(_rows, label="3. Time-to-Quality Curve (FineWeb-Edu)")
+    mo.ui.table(_rows, label="4. Time-to-Quality Curve (FineWeb-Edu)")
     return
 
 
