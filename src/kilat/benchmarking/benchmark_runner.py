@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 import torch
 
-from kilat.benchmarking import arms, loss_ablation, mqar_benchmark, plots, stability
+from kilat.benchmarking import arms, component_numerics, loss_ablation, mqar_benchmark, plots, stability
 from kilat.benchmarking.benchmark_config import BenchmarkConfig, fetch_benchmark_config, load_benchmark_config
 from kilat.benchmarking.results import append_rows_csv, compare_to_reference, environment_record, resolve_commit
 from kilat.benchmarking.recipe import autocast_setting, build_optimizer, optimizer_step
@@ -130,10 +130,12 @@ def run_time_to_quality_phase(run: BenchmarkRun) -> Dict[str, Any]:
     section = run.config.time_to_quality
     if section is None:
         raise ValueError(f"config {run.config.name!r} has no time_to_quality section")
-    run_time_to_quality(section, load_fineweb_tokens(section), run.out / "ttq_results.csv", run.env, run.device)
+    run_time_to_quality(section, run.config.models, load_fineweb_tokens(section), run.out / "ttq_results.csv",
+                        run.env, run.device)
     results = pd.read_csv(run.out / "ttq_results.csv")
-    final = results[results["status"] == "ok"].sort_values("step").groupby(["arm", "seed"]).tail(1)
-    summary = compare_to_reference(final, "val_nll", run.config.verdict, ("seq_len",), higher_is_better=False)
+    seeds = results[(results["status"] == "ok") & (results["run_type"] == "seed")]
+    final = seeds.sort_values("step").groupby(["arm", "seed"]).tail(1)
+    summary = compare_to_reference(final, "eval_nll", run.config.verdict, ("seq_len",), higher_is_better=False)
     return {"results": results, "final": final, "summary": summary,
             "figures": plots.plot_time_to_quality(results, run.out / "plots")}
 
@@ -144,9 +146,9 @@ def run_ce_phase(run: BenchmarkRun) -> Dict[str, Any]:
     section = run.config.ce_ablation
     if section is None:
         raise ValueError(f"config {run.config.name!r} has no ce_ablation section")
-    agreement = loss_ablation.run_ce_agreement(section, run.device)
+    agreement = loss_ablation.run_ce_agreement(section, run.config.models, run.device)
     append_rows_csv(agreement, run.out / "ce_agreement.csv", run.env)
-    throughput = loss_ablation.run_ce_throughput(section, run.device)
+    throughput = loss_ablation.run_ce_throughput(section, run.config.models, run.device)
     append_rows_csv(throughput, run.out / "ce_throughput.csv", run.env)
     return {"agreement": pd.DataFrame(agreement), "throughput": pd.DataFrame(throughput)}
 
@@ -157,10 +159,22 @@ def run_memory_phase(run: BenchmarkRun) -> Dict[str, Any]:
     section = run.config.memory_scaling
     if section is None:
         raise ValueError(f"config {run.config.name!r} has no memory_scaling section")
-    rows = arms.inference_memory_scaling(section, run.device)
+    rows = arms.inference_memory_scaling(section, run.config.models, run.device)
     append_rows_csv(rows, run.out / "memory_scaling.csv", run.env)
     return {"results": pd.DataFrame(rows),
             "figures": [plots.plot_memory_scaling(rows, run.out / "plots" / "memory_scaling.png")]}
+
+
+def run_component_numerics_phase(run: BenchmarkRun) -> Any:
+    """John6666 L4 sec. 4: Decay vs FP64, Kilat attention BF16/FP16 vs FP32, cache parity, causal prefix."""
+    import pandas as pd
+
+    section = run.config.component_numerics
+    if section is None:
+        raise ValueError(f"config {run.config.name!r} has no component_numerics section")
+    rows = component_numerics.run_component_numerics(section, run.device)
+    append_rows_csv(rows, run.out / "component_numerics.csv", run.env)
+    return pd.DataFrame(rows)
 
 
 def vram_fit_check(run: BenchmarkRun) -> Any:
@@ -172,19 +186,23 @@ def vram_fit_check(run: BenchmarkRun) -> Any:
     import pandas as pd
 
     cfg, rows = run.config, []
-    phases = []
+    phases: List[Any] = []  # (phase, [(arm, builder)], recipe, vocab, seq_len, n_runs per arm, parallel runs)
     if cfg.mqar is not None:
         m = cfg.mqar
-        phases.append(("mqar", m.arms, m.shape, m.recipe, m.vocab_size, max(L for L, _ in m.grid),
+        L = max(L for L, _ in m.grid)
+        builders = [(a, lambda a=a: arms.build_arm(a, m.shape, m.vocab_size, L)) for a in m.arms]
+        phases.append(("mqar", builders, m.recipe, m.vocab_size, L,
                        len(m.grid) * (len(m.sweep_lrs) + len(m.seeds)), m.parallel_runs))
     if cfg.time_to_quality is not None:
         t = cfg.time_to_quality
-        phases.append(("time_to_quality", t.arms, t.shape, t.recipe, t.vocab_size, t.seq_len, len(t.seeds), 1))
+        builders = [(n, lambda n=n: arms.build_model(cfg.models[n])) for n in t.models]
+        phases.append(("time_to_quality", builders, t.recipe, t.vocab_size, t.seq_len,
+                       len(t.sweep_lrs) + len(t.seeds), 1))
     cuda = run.device.type == "cuda"
     total = torch.cuda.get_device_properties(run.device).total_memory / 2**30 if cuda else float("nan")
     use_amp, amp_dtype, _ = autocast_setting(run.device)
-    for phase, arm_names, shape, recipe, vocab, seq_len, n_runs, parallel in phases:
-        for arm in arm_names:
+    for phase, builders, recipe, vocab, seq_len, n_runs, parallel in phases:
+        for arm, build in builders:
             row: Dict[str, Any] = {"phase": phase, "arm": arm, "batch_size": recipe.batch_size, "seq_len": seq_len,
                                    "peak_gib": float("nan"), "device_gib": total, "s_per_step": float("nan"),
                                    "est_hours_upper": float("nan"), "status": "ok"}
@@ -193,7 +211,7 @@ def vram_fit_check(run: BenchmarkRun) -> Any:
                 if cuda:
                     torch.cuda.empty_cache()
                     torch.cuda.reset_peak_memory_stats()
-                model = arms.build_arm(arm, shape, vocab, seq_len).to(run.device)
+                model = build().to(run.device)
                 optimizer, scheduler = build_optimizer(model, 1e-4, recipe)  # LR irrelevant: memory only
                 x = torch.randint(0, vocab, (recipe.batch_size, seq_len), device=run.device)
                 times = []

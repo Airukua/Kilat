@@ -19,6 +19,7 @@ from kilat.benchmarking.benchmark_config import BenchmarkConfig, VerdictSection,
 from kilat.benchmarking.benchmark_runner import (
     BenchmarkRun,
     run_ce_phase,
+    run_component_numerics_phase,
     run_memory_phase,
     run_mqar_phase,
     vram_fit_check,
@@ -147,25 +148,44 @@ def test_mqar_phase_end_to_end(tmp_path: Path) -> None:
                 run_mqar_phase(_run(tmp_path), sweep=False)
 
 
-def test_time_to_quality_with_given_tokens(tmp_path: Path) -> None:
-    section = _config().time_to_quality
-    assert section is not None
-    n_train = section.recipe.steps * section.recipe.batch_size * section.seq_len
-    tokens = (torch.randint(0, 64, (n_train,)), torch.randint(0, 64, (section.n_val_seqs * section.seq_len,)))
-    rows = run_time_to_quality(section, tokens, tmp_path / "ttq.csv", ENV, CPU)
-    assert {r["status"] for r in rows} == {"ok"}
-    assert {r["step"] for r in rows} == {2, 3}  # every eval_every steps plus the final step
+def test_time_to_quality_sweeps_on_val_then_scores_seeds_on_test(tmp_path: Path) -> None:
+    with Scenario("time-to-quality picks each model's LR on val and reports seeds on a disjoint test split"):
+        with Given("the tiny config and random token streams for train, val and test"):
+            cfg = _config()
+            section = cfg.time_to_quality
+            assert section is not None
+            n_train = section.recipe.steps * section.recipe.batch_size * section.seq_len
+            n_eval = section.n_val_seqs * section.seq_len
+            tokens = (torch.randint(0, 64, (n_train,)), torch.randint(0, 64, (n_eval,)),
+                      torch.randint(0, 64, (n_eval,)))
+        with When("it runs"):
+            rows = pd.DataFrame(run_time_to_quality(section, cfg.models, tokens, tmp_path / "ttq.csv", ENV, CPU))
+        with Then("every model runs the full LR sweep on val and the seeds on test, all ok"):
+            assert set(rows["status"]) == {"ok"} and set(rows["arm"]) == {"kilat", "gpt2"}
+            sweep, seeds = rows[rows["run_type"] == "sweep"], rows[rows["run_type"] == "seed"]
+            assert set(sweep["eval_split"]) == {"val"} and set(seeds["eval_split"]) == {"test"}
+            assert set(sweep["lr"]) == set(section.sweep_lrs)
+        with And("seed runs use the LR with the lowest final val NLL of that model"):
+            final = sweep[sweep["step"] == section.recipe.steps]
+            for arm, g in final.groupby("arm"):
+                assert set(seeds[seeds["arm"] == arm]["lr"]) == {g.sort_values("eval_nll")["lr"].iloc[0]}
+            assert {r for r in rows["step"]} == {2, 3}  # every eval_every steps plus the final step
 
 
-def test_ce_and_memory_phases(tmp_path: Path) -> None:
+def test_ce_memory_and_component_phases(tmp_path: Path) -> None:
     run = _run(tmp_path)
     ce = run_ce_phase(run)
-    assert set(ce["agreement"]["model"]) == {"kilat", "llama"}
+    assert set(ce["agreement"]["model"]) == {"kilat", "gpt2", "llama"}
     assert (ce["agreement"]["loss_abs_diff"] < 1e-4).all()
-    assert len(ce["throughput"]) == 2 * len(loss_ablation.CE_MODES)
+    assert len(ce["throughput"]) == 3 * len(loss_ablation.CE_MODES)
     mem = run_memory_phase(run)["results"]
     assert len(mem) == 4 and (tmp_path / "memory_scaling.csv").exists()
     assert set(mem["status"]) == {"ok"} and set(ce["throughput"]["status"]) == {"ok"}
+    comp = run_component_numerics_phase(run)
+    assert len(comp) == 1 + 2 and set(comp["status"]) == {"ok"}  # decay + one row per recall ratio
+    assert (comp["output_rel_l2"] < 0.05).all() and comp["finite"].all()
+    attn = comp[comp["component"] == "attention"]
+    assert attn["prefix_unchanged"].all() and (attn["cache_vs_full_rel_l2"] < 0.05).all()
 
 
 def test_vram_fit_check_covers_every_long_phase_arm(tmp_path: Path) -> None:

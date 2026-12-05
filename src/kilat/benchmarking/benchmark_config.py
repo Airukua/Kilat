@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Optional, Type, TypeVar, Union, get_args, ge
 import yaml
 
 T = TypeVar("T")
+MODEL_FAMILIES = ("kilat", "gpt2", "llama", "mixtral")
+PRECISIONS = ("bf16", "fp16", "fp32")
 
 
 @dataclass
@@ -76,10 +78,10 @@ class MQARSection:
 
 @dataclass
 class TimeToQualitySection:
-    arms: List[str]
-    shape: ArmShape
+    models: List[str]  # names in BenchmarkConfig.models
     recipe: TrainRecipe
-    lr: float
+    sweep_lrs: List[float]  # per-model LR sweep on the held-out split (one seed), then seeds at each model's best LR
+    sweep_seed: int
     seq_len: int
     vocab_size: int
     eval_every: int
@@ -92,7 +94,7 @@ class TimeToQualitySection:
 
 @dataclass
 class CEAblationSection:
-    models: Dict[str, Dict[str, Any]]  # name -> {family: kilat|llama|mixtral, config: {...}}
+    models: List[str]  # names in BenchmarkConfig.models
     precisions: List[str]
     shapes: List[List[int]]            # [batch, seq_len]
     lr: float
@@ -105,10 +107,41 @@ class CEAblationSection:
 
 @dataclass
 class MemoryScalingSection:
-    arms: List[str]
-    shape: ArmShape
-    vocab_size: int
+    models: List[str]  # names in BenchmarkConfig.models; max_position_embeddings is raised to max(seq_lens)
     seq_lens: List[int]
+
+
+@dataclass
+class DecayNumerics:
+    batch: int
+    seq_len: int
+    head_dim: int
+    decays: List[float]  # one lambda per head, in (0, 1); log_lambda = logit(lambda)
+
+
+@dataclass
+class AttentionNumerics:
+    batch: int
+    seq_len: int
+    vocab_size: int
+    n_embd: int
+    n_head: int
+    n_layer: int
+    latent_dim: int
+    rope_head_dim: int
+    recall_ratios: List[float]  # 0 = all Decay heads, 1 = all MLA heads
+    cache_split: int  # tokens in the first chunk of the cache-vs-full check
+    prefix_len: int  # tokens kept identical in the causal-prefix check
+
+
+@dataclass
+class ComponentNumericsSection:
+    """John6666 L4 check 4: Decay vs FP64 recurrence; Kilat attention BF16/FP16 vs FP32, cache vs full, causal prefix."""
+
+    precisions: List[str]
+    seed: int
+    decay: DecayNumerics
+    attention: AttentionNumerics
 
 
 @dataclass
@@ -128,10 +161,12 @@ class BenchmarkConfig:
     name: str
     output: OutputSection
     verdict: VerdictSection
+    models: Dict[str, Dict[str, Any]]  # name -> {family: kilat|gpt2|llama|mixtral, config: {...}}; may be {}
     mqar: Optional[MQARSection]
     time_to_quality: Optional[TimeToQualitySection]
     ce_ablation: Optional[CEAblationSection]
     memory_scaling: Optional[MemoryScalingSection]
+    component_numerics: Optional[ComponentNumericsSection]
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -194,18 +229,37 @@ def validate_benchmark_config(cfg: BenchmarkConfig) -> None:
         _require(st.probe_rows <= min(m.n_val, m.n_test), "mqar.stability.probe_rows exceeds n_val/n_test")
         bins = [b for pair in m.distance_bins for b in pair]
         _require(bins == sorted(bins), "mqar.distance_bins must be ascending and non-overlapping")
+    for name, spec in cfg.models.items():
+        _require(spec.get("family") in MODEL_FAMILIES and isinstance(spec.get("config"), dict),
+                 f"models.{name}: needs family in {'|'.join(MODEL_FAMILIES)} and a config mapping")
+    for section, names in (("time_to_quality", cfg.time_to_quality and cfg.time_to_quality.models),
+                           ("ce_ablation", cfg.ce_ablation and cfg.ce_ablation.models),
+                           ("memory_scaling", cfg.memory_scaling and cfg.memory_scaling.models)):
+        unknown = sorted(set(names or []) - set(cfg.models))
+        _require(not unknown, f"{section}.models: {unknown} not defined in models")
     if cfg.time_to_quality:
         t = cfg.time_to_quality
-        _validate_shape(t.shape, t.arms, "time_to_quality.shape")
         _require(len(t.dataset_revision) == 40, "time_to_quality.dataset_revision must be a pinned 40-char commit")
         _require(0 < t.eval_every <= t.recipe.steps, "time_to_quality.eval_every must be in (0, steps]")
+        _require(all(lr > 0 for lr in t.sweep_lrs) and len(t.sweep_lrs) >= 1, "time_to_quality.sweep_lrs must be positive")
+        _require(len(set(t.seeds)) == len(t.seeds), "time_to_quality.seeds must be unique")
+        for name in t.models:  # common tokenizer (John6666 sec. 6): every model must use the shards' vocabulary
+            model_cfg = cfg.models[name]["config"]
+            _require(model_cfg.get("vocab_size") == t.vocab_size,
+                     f"models.{name}.config.vocab_size must equal time_to_quality.vocab_size {t.vocab_size}")
+            _require(model_cfg.get("max_position_embeddings", 0) >= t.seq_len,
+                     f"models.{name}.config.max_position_embeddings must be >= time_to_quality.seq_len")
     if cfg.ce_ablation:
-        for name, spec in cfg.ce_ablation.models.items():
-            _require(spec.get("family") in ("kilat", "llama", "mixtral") and isinstance(spec.get("config"), dict),
-                     f"ce_ablation.models.{name}: needs family in kilat|llama|mixtral and a config mapping")
-        _require(set(cfg.ce_ablation.precisions) <= {"bf16", "fp16", "fp32"}, "ce_ablation.precisions: bf16|fp16|fp32")
-    if cfg.memory_scaling:
-        _validate_shape(cfg.memory_scaling.shape, cfg.memory_scaling.arms, "memory_scaling.shape")
+        _require(set(cfg.ce_ablation.precisions) <= set(PRECISIONS), "ce_ablation.precisions: bf16|fp16|fp32")
+    if cfg.component_numerics:
+        n = cfg.component_numerics
+        _require(set(n.precisions) <= {"bf16", "fp16"}, "component_numerics.precisions: bf16|fp16 (fp32/fp64 are references)")
+        _require(all(0 < d < 1 for d in n.decay.decays), "component_numerics.decay.decays must be in (0, 1)")
+        a = n.attention
+        _require(a.n_embd % a.n_head == 0, "component_numerics.attention: n_embd must be divisible by n_head")
+        _require(all(0 <= r <= 1 for r in a.recall_ratios), "component_numerics.attention.recall_ratios in [0, 1]")
+        _require(0 < a.cache_split < a.seq_len and 0 < a.prefix_len < a.seq_len,
+                 "component_numerics.attention: cache_split and prefix_len must be inside seq_len")
 
 
 def load_benchmark_config(source: Union[str, Path, Dict[str, Any]]) -> BenchmarkConfig:

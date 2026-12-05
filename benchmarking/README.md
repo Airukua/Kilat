@@ -1,14 +1,39 @@
 # Kilat benchmarks
 
 Notebooks only. All logic lives in `kilat.benchmarking` and every experiment number lives in
-`configs/benchmark/*.yaml`. Goal: decide under fair, reproducible conditions whether Macro-Synergy beats
-All Decay, All MLA and Uniform Mixed — not to make it win.
+`configs/benchmark/*.yaml`. Two questions, kept apart:
+
+- **Full benchmark (public):** how does Kilat compare with architectures people actually use — GPT-2/3
+  ("Transformer"), Llama 3 ("Transformer++": RoPE θ=500k, SwiGLU, RMSNorm, GQA 4:1) and Mixtral (sparse MoE)?
+  It runs the tests from the John6666 L4 evaluation for every model: §1 throughput/memory with standard vs
+  chunked CE, §2–3 loss agreement including FP16, §4 component numerics, §6 time-to-quality on FineWeb-Edu with
+  a common GPT-2 tokenizer.
+- **Topology ablation (internal):** which Kilat layer layout to use. MQAR (Zoology) and the stability metrics
+  live here only.
+
+Goal: fair, reproducible evidence — not to make Kilat win.
 
 | Notebook | Runs on | Config | Phases |
 |---|---|---|---|
-| `colab_quick_benchmark.ipynb` | Colab (free T4) | `quick.yaml` | MQAR (1 seed, fixed LR), CE agreement in FP16. Exploratory only. |
-| `molab_full_benchmark.py` | molab (96 GB) | `full.yaml` | MQAR (LR sweep + 3 seeds), FineWeb-Edu time-to-quality, CE ablation, memory scaling |
-| `molab_topology_ablation.py` | molab (96 GB) | `ablation.yaml` | 8-layer topologies: presence / ratio / placement / micro vs macro |
+| `colab_quick_benchmark.ipynb` | Colab (free T4) | `quick.yaml` | CE agreement + throughput in FP16 (1×1024), component numerics. Exploratory only. |
+| `molab_full_benchmark.py` | molab (96 GB) | `full.yaml` | Kilat vs GPT-2 / Llama 3 / Mixtral: time-to-quality (per-model LR sweep + 3 seeds), CE ablation, memory scaling, component numerics |
+| `molab_topology_ablation.py` | molab (96 GB) | `ablation.yaml` | MQAR on 8-layer topologies: presence / ratio / placement / micro vs macro, stability |
+
+## Full benchmark: models (`full.yaml` → `models`)
+
+All ~124M width (GPT-2 small), vocab 50257, tied embeddings, no dropout:
+`kilat_dense` (Macro-Synergy, dense FFN), `gpt2`, `llama3`, `kilat_moe` (8 experts, top-2 + 1 shared) and
+`mixtral` (8 experts, top-2). Time-to-quality compares the dense models (`kilat_dense`, `gpt2`, `llama3`):
+each model gets its own LR from a sweep on val (one seed), then 3 seeds at that LR are scored on a disjoint
+test split. CE and memory phases cover all five.
+
+| John6666 L4 | Phase | Output |
+|---|---|---|
+| §1 throughput, peak memory, standard vs chunked CE | `run_ce_phase` | `ce_throughput.csv` |
+| §2–3 common loss across backbones, FP16 agreement | `run_ce_phase` | `ce_agreement.csv` |
+| §4 Decay vs FP64; Kilat attention BF16/FP16 vs FP32 at recall 0/0.5/1; cache vs full; causal prefix | `run_component_numerics_phase` | `component_numerics.csv` |
+| §6 NLL vs tokens and GPU time, common tokenizer | `run_time_to_quality_phase` | `ttq_results.csv` |
+| §7 HF export left-padding mismatch | — | export bug, still open; not a benchmark |
 
 On molab, press **VRAM fit check** first: a few steps per arm at the largest shape report peak GiB, the share
 of the 96 GB used and an upper-bound wall time per phase. `full.yaml` and `ablation.yaml` are sized for 96 GB;
@@ -20,7 +45,7 @@ In CE and memory-scaling phases `oom` rows are results.
 Set `KILAT_REF` (Colab) or the git ref in the notebook header (molab). The exact installed commit, the config
 and the environment are written into every CSV row and `config.json`. To change an experiment, edit the YAML.
 
-## Arms
+## Ablation arms (MQAR)
 
 `all_decay` (`DDDD`), `all_mla` (`MMMM`), `uniform_mixed` (`UUUU`, 50/50 heads in each layer),
 `macro_synergy` (`DMDM`, native `recall_pattern="macro_synergy"`), `llama_mha` (HF Llama, MHA: the attention
@@ -82,6 +107,6 @@ inconclusive / not tested. One synthetic task or one short run never supports "u
 
 ## Not covered
 
-Parameter-budget-matched arms; per-arm LR sweep for time-to-quality; external efficient baselines (Mamba2,
+Parameter-budget-matched arms; external efficient baselines (Mamba2,
 Gated-DeltaNet hybrids); `pillars/p2_capability.py` still has its own MQAR loop (A1-style weight decay,
 `num_kv` tied to `seq_len`) and is not used here.

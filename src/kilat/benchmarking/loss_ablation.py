@@ -10,44 +10,31 @@ from typing import Any, Dict, List, Tuple
 
 import torch
 import torch.nn as nn
-from transformers import LlamaConfig, LlamaForCausalLM, MixtralConfig, MixtralForCausalLM
 
+from kilat.benchmarking.arms import build_model
 from kilat.benchmarking.benchmark_config import CEAblationSection
 from kilat.benchmarking.protocol import set_seed
-from kilat.configs.model_config import KilatConfig
 from kilat.models.kernels.chunked_ce import chunked_linear_cross_entropy
-from kilat.models.transformer import KilatTransformer
 
 CE_MODES = ("standard", "chunked")
 AMP_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
 
-def build_ce_model(spec: Dict[str, Any]) -> Tuple[str, nn.Module]:
-    """(family, model) from ``{family: kilat|llama|mixtral, config: {...}}``."""
-    family, cfg = spec["family"], spec["config"]
-    builders = {
-        "kilat": lambda: KilatTransformer(KilatConfig(**cfg)),
-        "llama": lambda: LlamaForCausalLM(LlamaConfig(**cfg)),
-        "mixtral": lambda: MixtralForCausalLM(MixtralConfig(**cfg)),
-    }
-    return family, builders[family]()
-
-
 def ce_loss(family: str, model: nn.Module, ids: torch.Tensor, mode: str) -> torch.Tensor:
-    """Kilat selects its CE path via return_logits; HF models get the same Kilat chunked operator."""
+    """Kilat selects its CE path via return_logits; HF models get the same Kilat chunked operator (John6666 sec. 2)."""
     if family == "kilat":
         return model(input_ids=ids, labels=ids, use_cache=False, return_logits=(mode == "standard")).loss
     if mode == "standard":
         return model(input_ids=ids, labels=ids, use_cache=False).loss
-    hidden = model.model(input_ids=ids, use_cache=False).last_hidden_state  # type: ignore[union-attr, operator]
-    return chunked_linear_cross_entropy(hidden, model.lm_head.weight, ids)[0]  # type: ignore[union-attr, arg-type]
+    hidden = model.base_model(input_ids=ids, use_cache=False).last_hidden_state  # type: ignore[operator]
+    head = model.get_output_embeddings().weight  # type: ignore[operator, union-attr]
+    return chunked_linear_cross_entropy(hidden, head, ids)[0]  # type: ignore[arg-type]
 
 
 def _setup(section: CEAblationSection, spec: Dict[str, Any], batch: int, seq_len: int, precision: str,
            device: torch.device) -> Tuple[str, nn.Module, torch.Tensor, torch.optim.Optimizer, torch.amp.GradScaler]:
     set_seed(section.model_seed, deterministic=False)
-    family, model = build_ce_model(spec)
-    model = model.to(device)
+    family, model = spec["family"], build_model(spec).to(device)
     vocab = spec["config"]["vocab_size"]
     ids = torch.randint(0, vocab, (batch, seq_len), generator=torch.Generator().manual_seed(section.data_seed)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=section.lr, weight_decay=section.weight_decay)
@@ -64,10 +51,12 @@ def _step(family: str, model: nn.Module, ids: torch.Tensor, mode: str, optimizer
     return loss
 
 
-def run_ce_throughput(section: CEAblationSection, device: torch.device) -> List[Dict[str, Any]]:
+def run_ce_throughput(section: CEAblationSection, models: Dict[str, Dict[str, Any]],
+                      device: torch.device) -> List[Dict[str, Any]]:
     """Synchronised forward+backward+optimizer time and peak allocated memory per (model, mode, precision, shape)."""
     rows = []
-    for name, spec in section.models.items():
+    for name in section.models:
+        spec = models[name]
         for precision in section.precisions:
             for batch, seq_len in section.shapes:
                 for mode in CE_MODES:
@@ -109,10 +98,12 @@ def _relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
     return ((actual - reference).norm() / reference.norm().clamp_min(torch.finfo(torch.float32).tiny)).item()
 
 
-def run_ce_agreement(section: CEAblationSection, device: torch.device) -> List[Dict[str, Any]]:
+def run_ce_agreement(section: CEAblationSection, models: Dict[str, Dict[str, Any]],
+                     device: torch.device) -> List[Dict[str, Any]]:
     """First-step loss / lm_head-gradient / AdamW-update agreement, chunked vs standard, same init and batch."""
     rows = []
-    for name, spec in section.models.items():
+    for name in section.models:
+        spec = models[name]
         for precision in section.precisions:
             for batch, seq_len in section.shapes:
                 try:
@@ -130,7 +121,7 @@ def _agreement_row(section: CEAblationSection, name: str, spec: Dict[str, Any], 
     result = {}
     for mode in CE_MODES:
         family, model, ids, optimizer, scaler = _setup(section, spec, batch, seq_len, precision, device)
-        head = model.lm_head.weight  # type: ignore[union-attr]
+        head = model.get_output_embeddings().weight  # type: ignore[operator, union-attr]
         before = head.detach().float().clone()
         loss = _step(family, model, ids, mode, optimizer, scaler, precision, device)
         scaler.unscale_(optimizer)

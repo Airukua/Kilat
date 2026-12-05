@@ -1,49 +1,51 @@
-# Full controlled benchmark (molab, 96 GB). Final evidence requires every cell to have >= min_seeds ok runs.
+# Full benchmark (molab, 96 GB): Kilat vs public architectures (GPT-2, Llama 3, Mixtral) with the tests of the
+# John6666 L4 evaluation: sec. 1 throughput/memory with standard vs chunked CE, sec. 2-3 loss agreement and FP16
+# check, sec. 4 component numerics, sec. 6 time-to-quality on FineWeb-Edu. MQAR is internal: see ablation.yaml.
 name: full
 output: {directory: results/full, github_repo: Airukua/Kilat}
-verdict: {reference_arm: macro_synergy, min_seeds: 3}
+verdict: {reference_arm: kilat_dense, min_seeds: 3}
 
-mqar:
-  # Zoology MQAR (Arora et al., ICLR 2024, App. E.2 / F.1; generator zoology/data/multiquery_ar.py):
-  # 100k train / 3k test, vocab 8192, 2 layers, AdamW wd 0.1, 10 % linear warmup, LR logspace(-4, -2, 4),
-  # 64 epochs. Batch 256 as in the repo's original_mqar_configs.py (paper: 8-64).
-  # Deviations: 4 heads (paper: 1; the mixed arms need >= 2 heads), cosine-to-floor after warmup (paper: unstated),
-  # a 3k val split for LR selection (paper reports the best LR on test), 3 seeds per cell (paper: 1).
-  arms: [all_decay, all_mla, uniform_mixed, macro_synergy, llama_mha]
-  arm_groups: {}
-  shape: {n_embd: 256, n_layer: 2, n_head: 4, ff_mult: 2.0, latent_ratio: 0.25, rope_fraction: 0.5,
-          init_scheme: width_scaled, ffn_mode: dense}
-  recipe: {steps: 25000, batch_size: 256, weight_decay: 0.1, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 2500}
-  vocab_size: 8192
-  # Exp 1 (length at KV = N/16): (64,4) (128,8) (256,16) (512,32). Exp 2 (KV at N = 256): (256,8) ... (256,64).
-  grid: [[64, 4], [128, 8], [256, 16], [512, 32], [256, 8], [256, 32], [256, 64]]
-  power_a: 0.01             # generator default used by the official configs (paper text F.1 states 0.1)
-  random_non_queries: true  # Zoology default
-  n_train: 100000           # 25000 x 256 / 100000 = 64 epochs
-  n_val: 3000
-  n_test: 3000
-  data_seed: 0
-  sweep_lrs: [0.0001, 0.00046415888, 0.0021544347, 0.01]   # np.logspace(-4, -2, 4)
-  sweep_seed: 0
-  seeds: [0, 1, 2]
-  distance_bins: [[1, 32], [33, 64], [65, 128], [129, 256], [257, 512]]
-  eval_chunk: 256
-  stability:              # kilat.benchmarking.stability; thresholds from the cited papers
-    spike_window: 1000      # OLMo 2 spike score: rolling window of previous values
-    spike_n_std: 7.0        # OLMo 2: >= 7 std from the rolling mean counts as a spike
-    massive_abs: 100.0      # Sun et al. 2024: |activation| > 100 ...
-    massive_ratio: 1000.0   # ... and >= 1000 x the median |activation| of its hidden state
-    probe_rows: 256         # eval rows for the initial loss l0 and the post-training probes
-  parallel_runs: 4          # runs at once on the 96 GB GPU; see vram_fit_check 'fits_parallel'
+models:
+  # ~124M (GPT-2-small width), common GPT-2 tokenizer (vocab 50257), no dropout anywhere, tied embeddings.
+  # Public baselines follow the Mamba/Zoology convention: "Transformer" = GPT-2/3 architecture (learned positions,
+  # LayerNorm, GELU MLP, MHA); "Transformer++" = Llama 3 recipe (RoPE theta 500k, SwiGLU, RMSNorm, GQA 4:1);
+  # Mixtral = public sparse MoE. max_position_embeddings is raised by memory_scaling to its longest length.
+  kilat_dense:
+    family: kilat
+    config: {vocab_size: 50257, n_embd: 768, n_layer: 12, n_head: 12, max_position_embeddings: 2048,
+             recall_ratio: 0.5, recall_pattern: macro_synergy, latent_dim: 192, use_rope: true, rope_head_dim: 32,
+             ffn_mode: dense, ff_mult: 2.6666666667, tie_word_embeddings: true, use_cache: false}
+  gpt2:
+    family: gpt2
+    config: {vocab_size: 50257, n_embd: 768, n_layer: 12, n_head: 12, max_position_embeddings: 2048,
+             resid_pdrop: 0.0, embd_pdrop: 0.0, attn_pdrop: 0.0, tie_word_embeddings: true, use_cache: false}
+  llama3:
+    family: llama
+    config: {vocab_size: 50257, hidden_size: 768, intermediate_size: 2048, num_hidden_layers: 12,
+             num_attention_heads: 12, num_key_value_heads: 3, rope_theta: 500000.0, rms_norm_eps: 0.00001,
+             max_position_embeddings: 2048, tie_word_embeddings: true, use_cache: false}
+  kilat_moe:
+    family: kilat
+    config: {vocab_size: 50257, n_embd: 384, n_layer: 12, n_head: 6, max_position_embeddings: 2048,
+             recall_ratio: 0.5, recall_pattern: macro_synergy, latent_dim: 96, use_rope: true, rope_head_dim: 32,
+             ffn_mode: moe, ff_mult: 2.6666666667, num_experts: 8, active_experts: 2, num_shared_experts: 1,
+             tie_word_embeddings: true, use_cache: false}
+  mixtral:
+    family: mixtral
+    config: {vocab_size: 50257, hidden_size: 384, intermediate_size: 1024, num_hidden_layers: 12,
+             num_attention_heads: 6, num_key_value_heads: 2, num_local_experts: 8, num_experts_per_tok: 2,
+             max_position_embeddings: 2048, tie_word_embeddings: true, use_cache: false}
+
+mqar: null
 
 time_to_quality:
-  arms: [all_decay, all_mla, uniform_mixed, macro_synergy, llama_mha]
-  # GPT-2-small width (~124M with embeddings). Estimated peak at B=64, L=1024: logits ~45 GB (50257 vocab,
-  # standard CE on logits for every arm), activations ~20 GB -> ~65-75 GB of 96.
-  shape: &ttq_shape {n_embd: 768, n_layer: 12, n_head: 12, ff_mult: 2.6666666667, latent_ratio: 0.25,
-                     rope_fraction: 0.5, init_scheme: width_scaled, ffn_mode: dense}
+  # Common tokenizer and data for every model (John6666 sec. 6). Per-model LR sweep on val with one seed, then
+  # 3 seeds at each model's best LR scored on a disjoint test split. 3000 x 64 x 1024 = 197M tokens per run.
+  # LR grid brackets GPT-3's 6e-4 for 125M (Brown et al. 2020, Table 2.1) by factors of 2.
+  models: [kilat_dense, gpt2, llama3]
   recipe: {steps: 3000, batch_size: 64, weight_decay: 0.1, grad_clip: 1.0, lr_floor_ratio: 0.1, warmup_steps: 150}
-  lr: 0.001               # one LR for all arms: documented limitation (no per-arm sweep at this scale)
+  sweep_lrs: [0.0003, 0.0006, 0.0012, 0.0024]
+  sweep_seed: 0
   seq_len: 1024
   vocab_size: 50257       # GPT-2 tokenizer of the token shards
   eval_every: 200
@@ -54,31 +56,11 @@ time_to_quality:
   shard_header_bytes: 1024  # 256 x int32 header of the llm.c shard format
 
 ce_ablation:
-  models:
-    kilat_dense:
-      family: kilat
-      config: {vocab_size: 50257, n_embd: 768, n_layer: 12, n_head: 12, max_position_embeddings: 2048,
-               recall_ratio: 0.5, recall_pattern: macro_synergy, latent_dim: 192, use_rope: true, rope_head_dim: 32,
-               ffn_mode: dense, ff_mult: 2.6666666667, tie_word_embeddings: true, use_cache: false}
-    llama_gqa:
-      family: llama
-      config: {vocab_size: 50257, hidden_size: 768, intermediate_size: 2048, num_hidden_layers: 12,
-               num_attention_heads: 12, num_key_value_heads: 4, max_position_embeddings: 2048,
-               tie_word_embeddings: true, use_cache: false}
-    kilat_moe:
-      family: kilat
-      config: {vocab_size: 50257, n_embd: 384, n_layer: 12, n_head: 6, max_position_embeddings: 2048,
-               recall_ratio: 0.5, recall_pattern: macro_synergy, latent_dim: 96, use_rope: true, rope_head_dim: 32,
-               ffn_mode: moe, ff_mult: 2.6666666667, num_experts: 8, active_experts: 2, num_shared_experts: 1,
-               tie_word_embeddings: true, use_cache: false}
-    mixtral:
-      family: mixtral
-      config: {vocab_size: 50257, hidden_size: 384, intermediate_size: 1024, num_hidden_layers: 12,
-               num_attention_heads: 6, num_key_value_heads: 2, num_local_experts: 8, num_experts_per_tok: 2,
-               max_position_embeddings: 2048, tie_word_embeddings: true, use_cache: false}
+  models: [kilat_dense, gpt2, llama3, kilat_moe, mixtral]
   precisions: [bf16, fp16]
-  # Large shapes are meant to exhaust standard CE: an 'oom' row where chunked CE fits is the result.
-  shapes: [[1, 2048], [16, 2048], [32, 2048], [64, 2048]]
+  # John6666 sec. 1 shapes first, then larger ones meant to exhaust standard CE on 96 GB:
+  # an 'oom' row where chunked CE fits is the result.
+  shapes: [[1, 512], [1, 1024], [1, 2048], [2, 512], [16, 2048], [32, 2048], [64, 2048]]
   lr: 0.0003
   weight_decay: 0.05
   model_seed: 83
@@ -87,7 +69,13 @@ ce_ablation:
   measure_steps: 4
 
 memory_scaling:
-  arms: [all_decay, all_mla, uniform_mixed, macro_synergy, llama_mha]
-  shape: *ttq_shape
-  vocab_size: 50257
-  seq_lens: [1024, 2048, 4096, 8192, 16384, 32768]   # 'oom' rows mark where an arm stops fitting
+  models: [kilat_dense, gpt2, llama3, kilat_moe, mixtral]
+  seq_lens: [1024, 2048, 4096, 8192, 16384, 32768]   # 'oom' rows mark where a model stops fitting
+
+component_numerics:
+  # John6666 L4 evaluation sec. 4 shapes. Small-shape numerical checks, not a long-context quality test.
+  precisions: [bf16, fp16]   # rows are 'unsupported' where the GPU has no BF16 (e.g. T4)
+  seed: 0
+  decay: {batch: 2, seq_len: 128, head_dim: 64, decays: [0.54, 0.70, 0.97, 0.99999]}
+  attention: {batch: 2, seq_len: 128, vocab_size: 256, n_embd: 128, n_head: 2, n_layer: 1, latent_dim: 32,
+              rope_head_dim: 32, recall_ratios: [0.0, 0.5, 1.0], cache_split: 64, prefix_len: 96}

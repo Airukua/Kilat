@@ -60,6 +60,11 @@ def _break(path: str, value: object) -> dict:
     ("mqar.arm_groups", {"g": ["not_an_arm"]}, "arm_groups"),
     ("time_to_quality.dataset_revision", "main", "revision"),
     ("ce_ablation.precisions", ["fp8"], "precision"),
+    ("ce_ablation.models", ["not_defined"], "not defined"),
+    ("models.gpt2.family", "bert", "family"),
+    ("time_to_quality.vocab_size", 50257, "vocab_size"),
+    ("component_numerics.decay.decays", [1.0], "decays"),
+    ("component_numerics.attention.prefix_len", 16, "inside seq_len"),
 ])
 def test_invalid_benchmark_config_is_rejected(path: str, value: object, match: str) -> None:
     with Scenario(f"a config with a bad {path} is rejected before any run"):

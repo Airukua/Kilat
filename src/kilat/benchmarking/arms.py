@@ -4,7 +4,14 @@ from typing import Any, Dict, List, Optional, Set
 
 import torch
 import torch.nn as nn
-from transformers import LlamaConfig, LlamaForCausalLM
+from transformers import (
+    GPT2Config,
+    GPT2LMHeadModel,
+    LlamaConfig,
+    LlamaForCausalLM,
+    MixtralConfig,
+    MixtralForCausalLM,
+)
 
 from kilat.benchmarking.benchmark_config import ArmShape, MemoryScalingSection
 from kilat.configs.model_config import KilatConfig
@@ -89,17 +96,35 @@ def inference_state_bytes(model: nn.Module, seq_len: int, vocab_size: int, devic
     return tensor_bytes(model(ids, use_cache=True).past_key_values)
 
 
-def inference_memory_scaling(section: MemoryScalingSection, device: torch.device) -> List[Dict[str, Any]]:
-    """Inference state MiB per arm across ``section.seq_lens`` (BF16 when supported)."""
+def build_model(spec: Dict[str, Any], overrides: Optional[Dict[str, Any]] = None) -> nn.Module:
+    """Model from ``{family, config}`` (``BenchmarkConfig.models``). Public baselines follow the Mamba/Zoology
+    convention: ``gpt2`` = Transformer (learned positions, LayerNorm, GELU, MHA), ``llama`` = Transformer++
+    (RoPE, SwiGLU, RMSNorm; Llama 3 adds GQA and rope_theta in the config), ``mixtral`` = public MoE.
+    """
+    cfg = {**spec["config"], **(overrides or {})}
+    builders = {
+        "kilat": lambda: KilatTransformer(KilatConfig(**cfg)),
+        "gpt2": lambda: GPT2LMHeadModel(GPT2Config(**cfg)),
+        "llama": lambda: LlamaForCausalLM(LlamaConfig(**cfg)),
+        "mixtral": lambda: MixtralForCausalLM(MixtralConfig(**cfg)),
+    }
+    return builders[spec["family"]]()
+
+
+def inference_memory_scaling(section: MemoryScalingSection, models: Dict[str, Dict[str, Any]],
+                             device: torch.device) -> List[Dict[str, Any]]:
+    """Inference state MiB per model across ``section.seq_lens`` (BF16 when supported). OOM rows are results."""
     dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
     rows = []
-    for arm in section.arms:
-        model = build_arm(arm, section.shape, section.vocab_size, max(section.seq_lens)).to(device=device, dtype=dtype)
+    for name in section.models:
+        spec = models[name]
+        model = build_model(spec, {"max_position_embeddings": max(section.seq_lens)}).to(device=device, dtype=dtype)
         for seq_len in section.seq_lens:
-            row = {"arm": arm, "seq_len": seq_len, "state_MiB": float("nan"), "dtype": str(dtype), "status": "ok"}
+            row = {"model": name, "family": spec["family"], "seq_len": seq_len, "state_MiB": float("nan"),
+                   "dtype": str(dtype), "status": "ok"}
             try:
-                row["state_MiB"] = inference_state_bytes(model, seq_len, section.vocab_size, device) / 2**20
-            except torch.OutOfMemoryError:  # the length where an arm stops fitting is itself a result
+                row["state_MiB"] = inference_state_bytes(model, seq_len, spec["config"]["vocab_size"], device) / 2**20
+            except torch.OutOfMemoryError:  # the length where a model stops fitting is itself a result
                 row["status"] = "oom"
                 if device.type == "cuda":
                     torch.cuda.empty_cache()

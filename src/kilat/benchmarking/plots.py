@@ -69,20 +69,20 @@ def plot_efficiency(df: Any, outdir: Path, by: str) -> List[Path]:
 
 
 def plot_time_to_quality(df: Any, outdir: Path) -> List[Path]:
-    """Validation NLL vs training tokens and vs elapsed GPU seconds, one line per (arm, seed)."""
+    """Held-out test NLL vs training tokens and vs elapsed GPU seconds, one line per (model, seed) at the best LR."""
     import matplotlib.pyplot as plt
 
-    ok = df[df["status"] == "ok"]
+    ok = df[(df["status"] == "ok") & (df["run_type"] == "seed")]
     paths = []
     for xcol, xlabel in (("train_tokens", "training tokens"), ("gpu_time_s", "elapsed GPU time (s)")):
         fig, ax = plt.subplots(figsize=(8, 4.5))
         for (arm, seed), sub in ok.groupby(["arm", "seed"]):
-            ax.plot(sub[xcol], sub["val_nll"], marker=".", label=f"{arm} seed={seed}")
+            ax.plot(sub[xcol], sub["eval_nll"], marker=".", label=f"{arm} seed={seed}")
         ax.set_xlabel(xlabel)
-        ax.set_ylabel("validation NLL (nats / token)")
-        ax.set_title(f"Validation NLL vs {xlabel}")
+        ax.set_ylabel("test NLL (nats / token)")
+        ax.set_title(f"Test NLL vs {xlabel}")
         ax.legend(fontsize=6, ncol=2)
-        paths.append(_save(fig, outdir / f"val_nll_vs_{xcol}.png"))
+        paths.append(_save(fig, outdir / f"test_nll_vs_{xcol}.png"))
     return paths
 
 
@@ -91,9 +91,9 @@ def plot_memory_scaling(rows: Sequence[dict], path: Path) -> Path:
     import matplotlib.pyplot as plt
 
     fig, ax = plt.subplots(figsize=(7, 4))
-    for arm in dict.fromkeys(r["arm"] for r in rows):
-        pts = [(r["seq_len"], r["state_MiB"]) for r in rows if r["arm"] == arm]
-        ax.plot(*zip(*pts), marker="o", label=arm)
+    for name in dict.fromkeys(r["model"] for r in rows):
+        pts = [(r["seq_len"], r["state_MiB"]) for r in rows if r["model"] == name]
+        ax.plot(*zip(*pts), marker="o", label=name)
     ax.set_xlabel("sequence length (tokens)")
     ax.set_ylabel("inference state (MiB, batch 1)")
     ax.set_title("KV cache + recurrent state vs sequence length")

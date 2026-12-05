@@ -3,6 +3,7 @@
 name: ablation
 output: {directory: results/ablation, github_repo: Airukua/Kilat}
 verdict: {reference_arm: DMDMDMDM, min_seeds: 3}
+models: {}
 
 mqar:
   arms: [DDDDDDDD, MMMMMMMM, DMDMDMDM, DDDMDDDM, DMMMDMMM, MDMDMDMD, DDDDMMMM, MMMMDDDD,
@@ -44,3 +45,4 @@ mqar:
 time_to_quality: null
 ce_ablation: null
 memory_scaling: null
+component_numerics: null
