@@ -17,6 +17,7 @@ from kilat.benchmarking.protocol import set_seed
 from kilat.models.kernels.chunked_ce import chunked_linear_cross_entropy
 
 CE_MODES = ("standard", "chunked")
+GRAD_SCALER_INIT_SCALE = 2.0**16  # torch.amp.GradScaler default
 AMP_DTYPES = {"bf16": torch.bfloat16, "fp16": torch.float16, "fp32": torch.float32}
 
 
@@ -32,13 +33,14 @@ def ce_loss(family: str, model: nn.Module, ids: torch.Tensor, mode: str) -> torc
 
 
 def _setup(section: CEAblationSection, spec: Dict[str, Any], batch: int, seq_len: int, precision: str,
-           device: torch.device) -> Tuple[str, nn.Module, torch.Tensor, torch.optim.Optimizer, torch.amp.GradScaler]:
+           device: torch.device, init_scale: float = GRAD_SCALER_INIT_SCALE,
+           ) -> Tuple[str, nn.Module, torch.Tensor, torch.optim.Optimizer, torch.amp.GradScaler]:
     set_seed(section.model_seed, deterministic=False)
     family, model = spec["family"], build_model(spec).to(device)
     vocab = spec["config"]["vocab_size"]
     ids = torch.randint(0, vocab, (batch, seq_len), generator=torch.Generator().manual_seed(section.data_seed)).to(device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=section.lr, weight_decay=section.weight_decay)
-    scaler = torch.amp.GradScaler(device.type, enabled=precision == "fp16")
+    scaler = torch.amp.GradScaler(device.type, init_scale=init_scale, enabled=precision == "fp16")
     return family, model, ids, optimizer, scaler
 
 
@@ -116,24 +118,44 @@ def run_ce_agreement(section: CEAblationSection, models: Dict[str, Dict[str, Any
     return rows
 
 
+def _agreement_mode(section: CEAblationSection, spec: Dict[str, Any], batch: int, seq_len: int, precision: str,
+                    device: torch.device, mode: str, scale: float) -> Tuple[float, torch.Tensor, torch.Tensor, int]:
+    """One first step: loss, unscaled lm_head grad, lm_head update, number of params with non-finite grads."""
+    family, model, ids, optimizer, scaler = _setup(section, spec, batch, seq_len, precision, device, scale)
+    head = model.get_output_embeddings().weight  # type: ignore[operator, union-attr]
+    before = head.detach().float().clone()
+    loss = _step(family, model, ids, mode, optimizer, scaler, precision, device)
+    scaler.unscale_(optimizer)
+    bad = sum(1 for p in model.parameters() if p.grad is not None and not torch.isfinite(p.grad).all())
+    grad = head.grad.detach().float().clone()  # type: ignore[union-attr]
+    scaler.step(optimizer)  # skipped by GradScaler when bad > 0
+    scaler.update()
+    out = (loss.item(), grad, head.detach().float() - before, bad)
+    del model, optimizer
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return out
+
+
 def _agreement_row(section: CEAblationSection, name: str, spec: Dict[str, Any], batch: int, seq_len: int,
                    precision: str, device: torch.device) -> Dict[str, Any]:
-    result = {}
-    for mode in CE_MODES:
-        family, model, ids, optimizer, scaler = _setup(section, spec, batch, seq_len, precision, device)
-        head = model.get_output_embeddings().weight  # type: ignore[operator, union-attr]
-        before = head.detach().float().clone()
-        loss = _step(family, model, ids, mode, optimizer, scaler, precision, device)
-        scaler.unscale_(optimizer)
-        grad = head.grad.detach().float().clone()  # type: ignore[union-attr]
-        scaler.step(optimizer)
-        scaler.update()
-        result[mode] = (loss.item(), grad, head.detach().float() - before)
-        del model, optimizer
-        if device.type == "cuda":
-            torch.cuda.empty_cache()
-    (loss_s, grad_s, upd_s), (loss_c, grad_c, upd_c) = result["standard"], result["chunked"]
-    return {"model": name, "precision": precision, "batch": batch, "seq_len": seq_len, "status": "ok",
+    """Both modes at the same loss scale. FP16: halve the scale until both steps are finite (GradScaler's backoff),
+    so a skipped step (zero update in both modes) is never reported as agreement."""
+    scale, first = GRAD_SCALER_INIT_SCALE, None
+    while True:
+        result = {mode: _agreement_mode(section, spec, batch, seq_len, precision, device, mode, scale) for mode in CE_MODES}
+        bad = max(result[mode][3] for mode in CE_MODES)
+        if first is None:  # what overflowed at the initial scale: lm_head only points at CE, many params at the body
+            first = {"nonfinite_params_at_init_scale": bad,
+                     "head_grad_nonfinite_at_init_scale": any(not torch.isfinite(result[m][1]).all() for m in CE_MODES)}
+        if not bad or precision != "fp16" or scale <= 1.0:
+            break
+        scale /= 2
+    (loss_s, grad_s, upd_s, _), (loss_c, grad_c, upd_c, _) = result["standard"], result["chunked"]
+    return {"model": name, "precision": precision, "batch": batch, "seq_len": seq_len,
+            "status": "nonfinite_grad" if bad else "ok",
+            "loss_scale": scale if precision == "fp16" else float("nan"),
+            **first,
             "loss_standard": loss_s, "loss_chunked": loss_c, "loss_abs_diff": abs(loss_s - loss_c),
             "head_grad_rel_l2": _relative_l2(grad_c, grad_s),
             "head_grad_zero_frac_chunked": (grad_c == 0).float().mean().item(),

@@ -195,3 +195,18 @@ def test_vram_fit_check_covers_every_long_phase_arm(tmp_path: Path) -> None:
         with Then("every MQAR and time-to-quality arm gets a row with a positive time estimate"):
             assert len(fit) == 3 + 2 and set(fit["status"]) == {"ok"}
             assert (fit["est_hours_upper"] > 0).all()
+
+
+def test_ce_agreement_backs_off_loss_scale_instead_of_reporting_a_skipped_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    cfg = _config()
+    with Scenario("an FP16 first step overflows at the initial loss scale"):
+        with Given("an initial scale so large that scaled grads are inf (loss x 2^127 overflows float32)"):
+            monkeypatch.setattr(loss_ablation, "GRAD_SCALER_INIT_SCALE", 2.0**127)
+        with When("chunked and standard CE are compared"):
+            row = loss_ablation._agreement_row(cfg.ce_ablation, "kilat", cfg.models["kilat"], 1, 16, "fp16", CPU)
+        with Then("the overflow is reported and the scale is halved until both steps are finite"):
+            assert row["nonfinite_params_at_init_scale"] > 0 and row["head_grad_nonfinite_at_init_scale"]
+            assert row["status"] == "ok" and row["loss_scale"] < 2.0**127
+        with And("both optimizer steps ran, so the comparison is real (not 0 vs 0)"):
+            assert row["update_rel_l2"] == row["update_rel_l2"] and row["head_grad_rel_l2"] == row["head_grad_rel_l2"]
+            assert row["head_grad_zero_frac_chunked"] < 1.0 and row["loss_abs_diff"] < 1e-2
