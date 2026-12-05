@@ -127,6 +127,7 @@ def train_mqar_arm(arm: str, splits: MQARSplits, section: MQARSection, seed: int
         set_seed(seed, deterministic=False)
         model = build_arm(arm, section.shape, section.vocab_size, L).to(device)
         row.update(parameter_counts(model))
+        row["latent_dim"] = getattr(getattr(model, "config", None), "latent_dim", None)  # actual, incl. @latent= overrides
         optimizer, scheduler = build_optimizer(model, lr, recipe)
         st, probe = section.stability, getattr(splits, eval_split)
         probe = (probe[0][:st.probe_rows], probe[1][:st.probe_rows])

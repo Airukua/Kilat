@@ -89,6 +89,23 @@ def test_arm_topologies() -> None:
                     arm_topology(bad, 4)
 
 
+def test_latent_override_changes_only_the_mla_latent() -> None:
+    shape = load_benchmark_config(tiny_config_dict()).mqar.shape  # type: ignore[union-attr]
+    with Scenario("an '@latent=' arm differs from its base arm only in the MLA latent dimension"):
+        with When("the base arm and a latent=24 variant are built"):
+            base, wide = build_arm("MM", shape, 64, 32), build_arm("MM@latent=24", shape, 64, 32)
+        with Then("topology and every non-latent module match; the latent and KV projections differ"):
+            assert arm_topology("MM@latent=24", 2) == "MM" and _layer_kinds(base) == _layer_kinds(wide)
+            assert wide.config.latent_dim == 24 != base.config.latent_dim
+            assert wide.layers[0].attn.kv_a_proj.weight.shape == (24, shape.n_embd)
+            changed = {n for n, p in base.named_parameters() if p.shape != dict(wide.named_parameters())[n].shape}
+            assert changed and all(any(k in n for k in ("kv_a_proj", "kv_a_norm", "kv_b_proj")) for n in changed)
+        with And("a bad value or a latent override on the Llama reference is rejected"):
+            for bad in ("MM@latent=0", "MM@latent=x", "llama_mha@latent=8"):
+                with pytest.raises(ValueError):
+                    arm_topology(bad, 2)
+
+
 def _layer_kinds(model: torch.nn.Module) -> list:
     return [(blk.attn.n_global_heads, blk.attn.n_recall_heads) for blk in model.layers]
 

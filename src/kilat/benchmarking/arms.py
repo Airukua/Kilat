@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Any, Dict, List, Optional, Set
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 import torch
 import torch.nn as nn
@@ -21,10 +21,22 @@ CANONICAL_ARMS = ("all_decay", "all_mla", "uniform_mixed", "macro_synergy", "lla
 LLAMA_ARM = "llama_mha"
 MACRO_SYNERGY = "macro_synergy"
 LAYER_RECALL_RATIO = {"D": 0.0, "M": 1.0, "U": 0.5}  # definition of the topology letters, not a hyperparameter
+LATENT_SUFFIX = "@latent="  # e.g. "MMMMMMMM@latent=64": same arm, only the MLA latent dim differs
+
+
+def split_latent_override(arm: str) -> Tuple[str, Optional[int]]:
+    """``"MMMMMMMM@latent=64"`` -> ``("MMMMMMMM", 64)``; no suffix -> ``(arm, None)``. Raises on a bad value."""
+    base, sep, value = arm.partition(LATENT_SUFFIX)
+    if not sep:
+        return arm, None
+    if not value.isdigit() or int(value) < 1 or base == LLAMA_ARM:
+        raise ValueError(f"arm {arm!r}: latent override needs a Kilat arm and a positive integer")
+    return base, int(value)
 
 
 def arm_topology(arm: str, n_layer: int) -> str:
     """Per-layer topology string for ``arm`` ('-' for the Llama reference). Raises on malformed input."""
+    arm = split_latent_override(arm)[0]
     if arm == LLAMA_ARM:
         return "-"
     named = {
@@ -48,6 +60,7 @@ def build_arm(arm: str, shape: ArmShape, vocab_size: int, max_len: int) -> nn.Mo
             max_position_embeddings=max_len, tie_word_embeddings=False, use_cache=False,
         ))
     topology = arm_topology(arm, shape.n_layer)
+    arm, latent_dim = split_latent_override(arm)
     pattern: Dict[str, Any] = (
         {"recall_pattern": MACRO_SYNERGY, "recall_ratio": LAYER_RECALL_RATIO["U"]} if arm == MACRO_SYNERGY
         else {"recall_pattern": "custom", "recall_ratios": [LAYER_RECALL_RATIO[c] for c in topology]}
@@ -55,7 +68,7 @@ def build_arm(arm: str, shape: ArmShape, vocab_size: int, max_len: int) -> nn.Mo
     head_dim = shape.n_embd // shape.n_head
     return KilatTransformer(KilatConfig(
         vocab_size=vocab_size, n_embd=shape.n_embd, n_layer=shape.n_layer, n_head=shape.n_head,
-        max_position_embeddings=max_len, latent_dim=int(shape.n_embd * shape.latent_ratio), use_rope=True,
+        max_position_embeddings=max_len, latent_dim=latent_dim or int(shape.n_embd * shape.latent_ratio), use_rope=True,
         rope_head_dim=int(head_dim * shape.rope_fraction), ffn_mode=shape.ffn_mode, ff_mult=shape.ff_mult,
         init_scheme=shape.init_scheme,
         tie_word_embeddings=False,  # width_scaled init requires untied embeddings; kept identical for every arm
