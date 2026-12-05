@@ -12,11 +12,13 @@ mqar:
     H2_ratio: [DDDDDDDD, DDDMDDDM, DMDMDMDM, DMMMDMMM, MMMMMMMM]            # 0/25/50/75/100 % M layers
     H3_placement: [DMDMDMDM, MDMDMDMD, DDDDMMMM, MMMMDDDD, DDMMDDMM, MMDDMMDD, DMMDDMMD]  # all at 50 % M
     micro_vs_macro: [UUUUUUUU, DMDMDMDM]
+  # 13 arms x 2 configs x (3 LRs + 3 seeds) = 156 runs: width kept at 128 so the study finishes in one session;
+  # VRAM goes to batch and length. Estimated peak at B=256, L=1024, 8 layers: ~40-55 GB (run vram_fit_check).
   shape: {n_embd: 128, n_layer: 8, n_head: 4, ff_mult: 2.0, latent_ratio: 0.25, rope_fraction: 0.5,
           init_scheme: width_scaled, ffn_mode: dense}
-  recipe: {steps: 3000, batch_size: 64, weight_decay: 0.01, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 0}
-  vocab_size: 256
-  grid: [[128, 8], [256, 8], [128, 16], [256, 16]]
+  recipe: {steps: 1500, batch_size: 256, weight_decay: 0.01, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 0}
+  vocab_size: 8192
+  grid: [[512, 32], [1024, 64]]   # moderate and hard; topology ranking, not the length x KV factorial (full.yaml)
   n_train: 200000
   n_val: 2000
   n_test: 4000
@@ -24,8 +26,8 @@ mqar:
   sweep_lrs: [0.0003, 0.001, 0.003]
   sweep_seed: 0
   seeds: [0, 1, 2]
-  distance_bins: [[1, 32], [33, 64], [65, 128], [129, 256]]
-  eval_chunk: 512
+  distance_bins: [[1, 64], [65, 128], [129, 256], [257, 512], [513, 1024]]
+  eval_chunk: 256
 
 time_to_quality: null
 ce_ablation: null

@@ -1,8 +1,3 @@
-"""Benchmark arms: Kilat topologies plus a Llama MHA attention reference, all from one ArmShape.
-
-An arm is a canonical name or a per-layer topology string (one letter per layer):
-    D = all Global-Decay heads, M = all Latent-MLA heads, U = 50/50 heads within the layer.
-"""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Optional, Set
@@ -101,8 +96,14 @@ def inference_memory_scaling(section: MemoryScalingSection, device: torch.device
     for arm in section.arms:
         model = build_arm(arm, section.shape, section.vocab_size, max(section.seq_lens)).to(device=device, dtype=dtype)
         for seq_len in section.seq_lens:
-            state = inference_state_bytes(model, seq_len, section.vocab_size, device)
-            rows.append({"arm": arm, "seq_len": seq_len, "state_MiB": state / 2**20, "dtype": str(dtype)})
+            row = {"arm": arm, "seq_len": seq_len, "state_MiB": float("nan"), "dtype": str(dtype), "status": "ok"}
+            try:
+                row["state_MiB"] = inference_state_bytes(model, seq_len, section.vocab_size, device) / 2**20
+            except torch.OutOfMemoryError:  # the length where an arm stops fitting is itself a result
+                row["status"] = "oom"
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
+            rows.append(row)
         del model
         if device.type == "cuda":
             torch.cuda.empty_cache()

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from dataclasses import dataclass
 from importlib import metadata
 from pathlib import Path
@@ -16,7 +17,10 @@ import torch
 from kilat.benchmarking import arms, loss_ablation, mqar_benchmark, plots
 from kilat.benchmarking.benchmark_config import BenchmarkConfig, fetch_benchmark_config, load_benchmark_config
 from kilat.benchmarking.results import append_rows_csv, compare_to_reference, environment_record, resolve_commit
-from kilat.benchmarking.time_to_quality import load_fineweb_tokens, run_time_to_quality
+from kilat.benchmarking.recipe import autocast_setting, build_optimizer, optimizer_step
+from kilat.benchmarking.time_to_quality import load_fineweb_tokens, next_token_nll, run_time_to_quality
+
+FIT_CHECK_STEPS = 3  # 1 warm-up + 2 timed: enough for a wall-time estimate, cheap next to any phase
 
 
 @dataclass
@@ -120,3 +124,64 @@ def run_memory_phase(run: BenchmarkRun) -> Dict[str, Any]:
     append_rows_csv(rows, run.out / "memory_scaling.csv", run.env)
     return {"results": pd.DataFrame(rows),
             "figures": [plots.plot_memory_scaling(rows, run.out / "plots" / "memory_scaling.png")]}
+
+
+def vram_fit_check(run: BenchmarkRun) -> Any:
+    """A few optimizer steps per arm at each phase's largest shape, before the long runs.
+
+    Reports peak GiB vs device total and an upper-bound wall time for all of that arm's runs in the phase
+    (every run timed at the largest shape). An arm that does not fit is reported with status='oom'.
+    """
+    import pandas as pd
+
+    cfg, rows = run.config, []
+    phases = []
+    if cfg.mqar is not None:
+        m = cfg.mqar
+        phases.append(("mqar", m.arms, m.shape, m.recipe, m.vocab_size, max(L for L, _ in m.grid),
+                       len(m.grid) * (len(m.sweep_lrs) + len(m.seeds))))
+    if cfg.time_to_quality is not None:
+        t = cfg.time_to_quality
+        phases.append(("time_to_quality", t.arms, t.shape, t.recipe, t.vocab_size, t.seq_len, len(t.seeds)))
+    cuda = run.device.type == "cuda"
+    total = torch.cuda.get_device_properties(run.device).total_memory / 2**30 if cuda else float("nan")
+    use_amp, amp_dtype, _ = autocast_setting(run.device)
+    for phase, arm_names, shape, recipe, vocab, seq_len, n_runs in phases:
+        for arm in arm_names:
+            row: Dict[str, Any] = {"phase": phase, "arm": arm, "batch_size": recipe.batch_size, "seq_len": seq_len,
+                                   "peak_gib": float("nan"), "device_gib": total, "s_per_step": float("nan"),
+                                   "est_hours_upper": float("nan"), "status": "ok"}
+            model = None
+            try:
+                if cuda:
+                    torch.cuda.empty_cache()
+                    torch.cuda.reset_peak_memory_stats()
+                model = arms.build_arm(arm, shape, vocab, seq_len).to(run.device)
+                optimizer, scheduler = build_optimizer(model, 1e-4, recipe)  # LR irrelevant: memory only
+                x = torch.randint(0, vocab, (recipe.batch_size, seq_len), device=run.device)
+                times = []
+                for step in range(FIT_CHECK_STEPS):  # step 0 is warm-up (allocation, kernel compilation)
+                    if cuda:
+                        torch.cuda.synchronize()
+                    start = time.perf_counter()
+                    with torch.autocast(run.device.type, dtype=amp_dtype, enabled=use_amp):
+                        loss = next_token_nll(model, x, vocab, "mean")
+                    optimizer_step(model, loss, optimizer, scheduler, recipe, step)
+                    if cuda:
+                        torch.cuda.synchronize()
+                    times.append(time.perf_counter() - start)
+                row["s_per_step"] = sum(times[1:]) / len(times[1:])
+                row["est_hours_upper"] = row["s_per_step"] * recipe.steps * n_runs / 3600
+                if cuda:
+                    row["peak_gib"] = torch.cuda.max_memory_allocated() / 2**30
+            except torch.OutOfMemoryError:
+                row["status"] = "oom"
+            finally:
+                del model
+                if cuda:
+                    torch.cuda.empty_cache()
+            row["used_frac"] = row["peak_gib"] / total
+            rows.append(row)
+            print(f"[fit] {phase} {arm} B={recipe.batch_size} L={seq_len}: {row['peak_gib']:.1f} / {total:.1f} GiB, "
+                  f"<= {row['est_hours_upper']:.1f} h for {n_runs} runs, {row['status']}")
+    return pd.DataFrame(rows)

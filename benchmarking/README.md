@@ -10,6 +10,10 @@ All Decay, All MLA and Uniform Mixed — not to make it win.
 | `molab_full_benchmark.py` | molab (96 GB) | `full.yaml` | MQAR (LR sweep + 3 seeds), FineWeb-Edu time-to-quality, CE ablation, memory scaling |
 | `molab_topology_ablation.py` | molab (96 GB) | `ablation.yaml` | 8-layer topologies: presence / ratio / placement / micro vs macro |
 
+On molab, press **VRAM fit check** first: a few steps per arm at the largest shape report peak GiB, the share
+of the 96 GB used and an upper-bound wall time per phase. `full.yaml` and `ablation.yaml` are sized for 96 GB;
+an `oom` row there means lower `batch_size` in the YAML. In CE and memory-scaling phases `oom` rows are results.
+
 Set `KILAT_REF` (Colab) or the git ref in the notebook header (molab). The exact installed commit, the config
 and the environment are written into every CSV row and `config.json`. To change an experiment, edit the YAML.
 

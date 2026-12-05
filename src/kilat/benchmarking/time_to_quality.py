@@ -45,7 +45,7 @@ def load_fineweb_tokens(section: TimeToQualitySection) -> Tuple[torch.Tensor, to
     return torch.cat(parts), torch.from_numpy(np.asarray(val[:need_val], dtype=np.int64))
 
 
-def _next_token_nll(model: nn.Module, x: torch.Tensor, vocab_size: int, reduction: str) -> torch.Tensor:
+def next_token_nll(model: nn.Module, x: torch.Tensor, vocab_size: int, reduction: str) -> torch.Tensor:
     logits = model(x, use_cache=False).logits
     return F.cross_entropy(logits[:, :-1].float().reshape(-1, vocab_size), x[:, 1:].reshape(-1), reduction=reduction)
 
@@ -58,7 +58,7 @@ def validation_nll(model: nn.Module, val: torch.Tensor, section: TimeToQualitySe
     for i in range(0, val.shape[0], section.recipe.batch_size):
         v = val[i:i + section.recipe.batch_size].to(device)
         with torch.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-            total += _next_token_nll(model, v, section.vocab_size, "sum").item()
+            total += next_token_nll(model, v, section.vocab_size, "sum").item()
         count += v[:, 1:].numel()
     return total / count
 
@@ -93,7 +93,7 @@ def run_time_to_quality(section: TimeToQualitySection, tokens: Tuple[torch.Tenso
                     model.train()
                     optimizer.zero_grad(set_to_none=True)
                     with torch.autocast(device.type, dtype=amp_dtype, enabled=use_amp):
-                        loss = _next_token_nll(model, x, section.vocab_size, "mean")
+                        loss = next_token_nll(model, x, section.vocab_size, "mean")
                     optimizer_step(model, loss, optimizer, scheduler, recipe, step)
                     if device.type == "cuda":
                         torch.cuda.synchronize()

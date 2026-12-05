@@ -17,7 +17,7 @@ app = marimo.App(width="medium")
 def _():
     import marimo as mo
 
-    from kilat.benchmarking.benchmark_runner import run_mqar_phase, start_run
+    from kilat.benchmarking.benchmark_runner import run_mqar_phase, start_run, vram_fit_check
 
     run = start_run("ablation", "main", "Airukua/Kilat")
     mo.md(
@@ -27,12 +27,28 @@ def _():
         "Add new topologies to `mqar.arms` in `configs/benchmark/ablation.yaml`.\n\n"
         + "\n".join(f"- `{k}`: `{v}`" for k, v in run.env.items())
     )
-    return mo, run, run_mqar_phase
+    return mo, run, run_mqar_phase, vram_fit_check
 
 
 @app.cell
 def _(mo):
-    run_btn = mo.ui.run_button(label="▶ Run ablation: LR sweep (val) then seeds (test)")
+    fit_btn = mo.ui.run_button(label="▶ 1. VRAM fit check (minutes): peak GiB and estimated hours per arm")
+    fit_btn
+    return (fit_btn,)
+
+
+@app.cell
+def _(fit_btn, mo, run, vram_fit_check):
+    mo.stop(not fit_btn.value)
+    _fit = vram_fit_check(run)
+    mo.vstack([mo.md("## VRAM fit check (`used_frac` near 1.0 = GPU filled; `oom` = shrink batch in the YAML)"),
+               _fit, mo.md(f"**Upper bound for the whole ablation: {_fit['est_hours_upper'].sum():.1f} h**")])
+    return
+
+
+@app.cell
+def _(mo):
+    run_btn = mo.ui.run_button(label="▶ 2. Run ablation: LR sweep (val) then seeds (test)")
     run_btn
     return (run_btn,)
 

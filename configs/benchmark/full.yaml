@@ -4,28 +4,32 @@ output: {directory: results/full, github_repo: Airukua/Kilat}
 verdict: {reference_arm: macro_synergy, min_seeds: 3}
 
 mqar:
+  # Sized for a 96 GB GPU (run vram_fit_check first). Estimated peak at B=256, L=1024: logits ~25 GB
+  # (8192 vocab, bf16 + fp32 loss + grads), activations ~8 GB, MLA scores up to ~13 GB -> ~45-60 GB.
   arms: [all_decay, all_mla, uniform_mixed, macro_synergy, llama_mha]
   arm_groups: {}
-  shape: {n_embd: 128, n_layer: 4, n_head: 4, ff_mult: 2.0, latent_ratio: 0.25, rope_fraction: 0.5,
+  shape: {n_embd: 256, n_layer: 4, n_head: 4, ff_mult: 2.0, latent_ratio: 0.25, rope_fraction: 0.5,
           init_scheme: width_scaled, ffn_mode: dense}
-  recipe: {steps: 2000, batch_size: 32, weight_decay: 0.01, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 0}
-  vocab_size: 256
-  grid: [[128, 8], [256, 8], [128, 16], [256, 16]]
-  n_train: 100000
+  recipe: {steps: 1500, batch_size: 256, weight_decay: 0.01, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 0}
+  vocab_size: 8192        # Zoology MQAR vocabulary: keys/values no longer memorisable from a 256-token alphabet
+  grid: [[512, 32], [1024, 32], [512, 64], [1024, 64]]   # 2 x 2: length and KV count not confounded
+  n_train: 200000         # 1500 x 256 = 384k examples -> ~1.9 epochs (recorded per run)
   n_val: 2000
   n_test: 4000
   data_seed: 0
   sweep_lrs: [0.0003, 0.001, 0.003]
   sweep_seed: 0
   seeds: [0, 1, 2]
-  distance_bins: [[1, 32], [33, 64], [65, 128], [129, 256]]
-  eval_chunk: 512
+  distance_bins: [[1, 64], [65, 128], [129, 256], [257, 512], [513, 1024]]
+  eval_chunk: 256
 
 time_to_quality:
   arms: [all_decay, all_mla, uniform_mixed, macro_synergy, llama_mha]
-  shape: &ttq_shape {n_embd: 512, n_layer: 8, n_head: 8, ff_mult: 2.6666666667, latent_ratio: 0.25,
+  # GPT-2-small width (~124M with embeddings). Estimated peak at B=64, L=1024: logits ~45 GB (50257 vocab,
+  # standard CE on logits for every arm), activations ~20 GB -> ~65-75 GB of 96.
+  shape: &ttq_shape {n_embd: 768, n_layer: 12, n_head: 12, ff_mult: 2.6666666667, latent_ratio: 0.25,
                      rope_fraction: 0.5, init_scheme: width_scaled, ffn_mode: dense}
-  recipe: {steps: 4000, batch_size: 32, weight_decay: 0.1, grad_clip: 1.0, lr_floor_ratio: 0.1, warmup_steps: 100}
+  recipe: {steps: 3000, batch_size: 64, weight_decay: 0.1, grad_clip: 1.0, lr_floor_ratio: 0.1, warmup_steps: 150}
   lr: 0.001               # one LR for all arms: documented limitation (no per-arm sweep at this scale)
   seq_len: 1024
   vocab_size: 50257       # GPT-2 tokenizer of the token shards
@@ -60,7 +64,8 @@ ce_ablation:
                num_attention_heads: 6, num_key_value_heads: 2, num_local_experts: 8, num_experts_per_tok: 2,
                max_position_embeddings: 2048, tie_word_embeddings: true, use_cache: false}
   precisions: [bf16, fp16]
-  shapes: [[1, 512], [1, 1024], [1, 2048], [16, 2048]]
+  # Large shapes are meant to exhaust standard CE: an 'oom' row where chunked CE fits is the result.
+  shapes: [[1, 2048], [16, 2048], [32, 2048], [64, 2048]]
   lr: 0.0003
   weight_decay: 0.05
   model_seed: 83
@@ -72,4 +77,4 @@ memory_scaling:
   arms: [all_decay, all_mla, uniform_mixed, macro_synergy, llama_mha]
   shape: *ttq_shape
   vocab_size: 50257
-  seq_lens: [512, 1024, 2048, 4096]
+  seq_lens: [1024, 2048, 4096, 8192, 16384, 32768]   # 'oom' rows mark where an arm stops fitting

@@ -16,7 +16,13 @@ import torch
 
 from kilat.benchmarking import loss_ablation, mqar_benchmark
 from kilat.benchmarking.benchmark_config import BenchmarkConfig, VerdictSection, load_benchmark_config
-from kilat.benchmarking.benchmark_runner import BenchmarkRun, run_ce_phase, run_memory_phase, run_mqar_phase
+from kilat.benchmarking.benchmark_runner import (
+    BenchmarkRun,
+    run_ce_phase,
+    run_memory_phase,
+    run_mqar_phase,
+    vram_fit_check,
+)
 from kilat.benchmarking.results import append_rows_csv, compare_to_reference
 from kilat.benchmarking.time_to_quality import run_time_to_quality
 from tests.shared.benchmark_fixtures import tiny_config_dict
@@ -134,3 +140,13 @@ def test_ce_and_memory_phases(tmp_path: Path) -> None:
     assert len(ce["throughput"]) == 2 * len(loss_ablation.CE_MODES)
     mem = run_memory_phase(run)["results"]
     assert len(mem) == 4 and (tmp_path / "memory_scaling.csv").exists()
+    assert set(mem["status"]) == {"ok"} and set(ce["throughput"]["status"]) == {"ok"}
+
+
+def test_vram_fit_check_covers_every_long_phase_arm(tmp_path: Path) -> None:
+    with Scenario("the fit check runs before any long phase"):
+        with When("it runs on the tiny config"):
+            fit = vram_fit_check(_run(tmp_path))
+        with Then("every MQAR and time-to-quality arm gets a row with a positive time estimate"):
+            assert len(fit) == 3 + 2 and set(fit["status"]) == {"ok"}
+            assert (fit["est_hours_upper"] > 0).all()

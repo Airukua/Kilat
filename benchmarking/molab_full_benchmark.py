@@ -23,6 +23,7 @@ def _():
         run_mqar_phase,
         run_time_to_quality_phase,
         start_run,
+        vram_fit_check,
     )
 
     run = start_run("full", "main", "Airukua/Kilat")
@@ -32,7 +33,23 @@ def _():
         "Llama MHA is the attention reference. Config: `configs/benchmark/full.yaml`.\n\n"
         + "\n".join(f"- `{k}`: `{v}`" for k, v in run.env.items())
     )
-    return mo, run, run_ce_phase, run_memory_phase, run_mqar_phase, run_time_to_quality_phase
+    return mo, run, run_ce_phase, run_memory_phase, run_mqar_phase, run_time_to_quality_phase, vram_fit_check
+
+
+@app.cell
+def _(mo):
+    fit_btn = mo.ui.run_button(label="▶ 1. VRAM fit check (minutes): peak GiB and estimated hours per arm")
+    fit_btn
+    return (fit_btn,)
+
+
+@app.cell
+def _(fit_btn, mo, run, vram_fit_check):
+    mo.stop(not fit_btn.value)
+    _fit = vram_fit_check(run)
+    mo.vstack([mo.md("## VRAM fit check (`used_frac` near 1.0 = GPU filled; `oom` = shrink batch in the YAML)"),
+               _fit, mo.md(f"**Upper bound, MQAR + time-to-quality: {_fit['est_hours_upper'].sum():.1f} h**")])
+    return
 
 
 @app.cell

@@ -71,29 +71,38 @@ def run_ce_throughput(section: CEAblationSection, device: torch.device) -> List[
         for precision in section.precisions:
             for batch, seq_len in section.shapes:
                 for mode in CE_MODES:
-                    family, model, ids, optimizer, scaler = _setup(section, spec, batch, seq_len, precision, device)
-                    times = []
-                    for i in range(section.warmup_steps + section.measure_steps):
-                        if i == section.warmup_steps and device.type == "cuda":
-                            torch.cuda.reset_peak_memory_stats()
-                        if device.type == "cuda":
-                            torch.cuda.synchronize()
-                        start = time.perf_counter()
-                        _step(family, model, ids, mode, optimizer, scaler, precision, device)
-                        scaler.step(optimizer)
-                        scaler.update()
-                        if device.type == "cuda":
-                            torch.cuda.synchronize()
-                        times.append(time.perf_counter() - start)
-                    measured = times[section.warmup_steps:]
-                    rows.append({"model": name, "family": family, "ce_mode": mode, "precision": precision,
-                                 "batch": batch, "seq_len": seq_len, "ms_step": 1000 * sum(measured) / len(measured),
-                                 "tok_s": batch * seq_len * len(measured) / sum(measured),
-                                 "peak_alloc_gib": torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else float("nan")})
-                    del model, optimizer
+                    row = {"model": name, "ce_mode": mode, "precision": precision, "batch": batch, "seq_len": seq_len}
+                    try:
+                        row.update(_measure_throughput(section, spec, batch, seq_len, precision, mode, device))
+                    except torch.OutOfMemoryError:  # standard CE running out where chunked fits is the result
+                        row["status"] = "oom"
                     if device.type == "cuda":
                         torch.cuda.empty_cache()
+                    rows.append(row)
     return rows
+
+
+def _measure_throughput(section: CEAblationSection, spec: Dict[str, Any], batch: int, seq_len: int, precision: str,
+                        mode: str, device: torch.device) -> Dict[str, Any]:
+    family, model, ids, optimizer, scaler = _setup(section, spec, batch, seq_len, precision, device)
+    times = []
+    for i in range(section.warmup_steps + section.measure_steps):
+        if i == section.warmup_steps and device.type == "cuda":
+            torch.cuda.reset_peak_memory_stats()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        start = time.perf_counter()
+        _step(family, model, ids, mode, optimizer, scaler, precision, device)
+        scaler.step(optimizer)
+        scaler.update()
+        if device.type == "cuda":
+            torch.cuda.synchronize()
+        times.append(time.perf_counter() - start)
+    measured = times[section.warmup_steps:]
+    return {"family": family, "ms_step": 1000 * sum(measured) / len(measured),
+            "tok_s": batch * seq_len * len(measured) / sum(measured),
+            "peak_alloc_gib": torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else float("nan"),
+            "status": "ok"}
 
 
 def _relative_l2(actual: torch.Tensor, reference: torch.Tensor) -> float:
@@ -106,24 +115,35 @@ def run_ce_agreement(section: CEAblationSection, device: torch.device) -> List[D
     for name, spec in section.models.items():
         for precision in section.precisions:
             for batch, seq_len in section.shapes:
-                result = {}
-                for mode in CE_MODES:
-                    family, model, ids, optimizer, scaler = _setup(section, spec, batch, seq_len, precision, device)
-                    head = model.lm_head.weight  # type: ignore[union-attr]
-                    before = head.detach().float().clone()
-                    loss = _step(family, model, ids, mode, optimizer, scaler, precision, device)
-                    scaler.unscale_(optimizer)
-                    grad = head.grad.detach().float().clone()  # type: ignore[union-attr]
-                    scaler.step(optimizer)
-                    scaler.update()
-                    result[mode] = (loss.item(), grad, head.detach().float() - before)
-                    del model, optimizer
-                    if device.type == "cuda":
-                        torch.cuda.empty_cache()
-                (loss_s, grad_s, upd_s), (loss_c, grad_c, upd_c) = result["standard"], result["chunked"]
-                rows.append({"model": name, "precision": precision, "batch": batch, "seq_len": seq_len,
-                             "loss_standard": loss_s, "loss_chunked": loss_c, "loss_abs_diff": abs(loss_s - loss_c),
-                             "head_grad_rel_l2": _relative_l2(grad_c, grad_s),
-                             "head_grad_zero_frac_chunked": (grad_c == 0).float().mean().item(),
-                             "update_rel_l2": _relative_l2(upd_c, upd_s)})
+                try:
+                    rows.append(_agreement_row(section, name, spec, batch, seq_len, precision, device))
+                except torch.OutOfMemoryError:
+                    rows.append({"model": name, "precision": precision, "batch": batch, "seq_len": seq_len,
+                                 "status": "oom"})
+                if device.type == "cuda":
+                    torch.cuda.empty_cache()
     return rows
+
+
+def _agreement_row(section: CEAblationSection, name: str, spec: Dict[str, Any], batch: int, seq_len: int,
+                   precision: str, device: torch.device) -> Dict[str, Any]:
+    result = {}
+    for mode in CE_MODES:
+        family, model, ids, optimizer, scaler = _setup(section, spec, batch, seq_len, precision, device)
+        head = model.lm_head.weight  # type: ignore[union-attr]
+        before = head.detach().float().clone()
+        loss = _step(family, model, ids, mode, optimizer, scaler, precision, device)
+        scaler.unscale_(optimizer)
+        grad = head.grad.detach().float().clone()  # type: ignore[union-attr]
+        scaler.step(optimizer)
+        scaler.update()
+        result[mode] = (loss.item(), grad, head.detach().float() - before)
+        del model, optimizer
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    (loss_s, grad_s, upd_s), (loss_c, grad_c, upd_c) = result["standard"], result["chunked"]
+    return {"model": name, "precision": precision, "batch": batch, "seq_len": seq_len, "status": "ok",
+            "loss_standard": loss_s, "loss_chunked": loss_c, "loss_abs_diff": abs(loss_s - loss_c),
+            "head_grad_rel_l2": _relative_l2(grad_c, grad_s),
+            "head_grad_zero_frac_chunked": (grad_c == 0).float().mean().item(),
+            "update_rel_l2": _relative_l2(upd_c, upd_s)}
