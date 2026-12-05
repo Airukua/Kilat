@@ -1,0 +1,109 @@
+"""Benchmark arms: Kilat topologies plus a Llama MHA attention reference, all from one ArmShape.
+
+An arm is a canonical name or a per-layer topology string (one letter per layer):
+    D = all Global-Decay heads, M = all Latent-MLA heads, U = 50/50 heads within the layer.
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Set
+
+import torch
+import torch.nn as nn
+from transformers import LlamaConfig, LlamaForCausalLM
+
+from kilat.benchmarking.benchmark_config import ArmShape, MemoryScalingSection
+from kilat.configs.model_config import KilatConfig
+from kilat.models.transformer import KilatTransformer
+
+CANONICAL_ARMS = ("all_decay", "all_mla", "uniform_mixed", "macro_synergy", "llama_mha")
+LLAMA_ARM = "llama_mha"
+MACRO_SYNERGY = "macro_synergy"
+LAYER_RECALL_RATIO = {"D": 0.0, "M": 1.0, "U": 0.5}  # definition of the topology letters, not a hyperparameter
+
+
+def arm_topology(arm: str, n_layer: int) -> str:
+    """Per-layer topology string for ``arm`` ('-' for the Llama reference). Raises on malformed input."""
+    if arm == LLAMA_ARM:
+        return "-"
+    named = {
+        "all_decay": "D" * n_layer,
+        "all_mla": "M" * n_layer,
+        "uniform_mixed": "U" * n_layer,
+        MACRO_SYNERGY: "".join("DM"[i % 2] for i in range(n_layer)),
+    }
+    topology = named.get(arm, arm)
+    if len(topology) != n_layer or set(topology) - set(LAYER_RECALL_RATIO):
+        raise ValueError(f"arm {arm!r}: expected one of {CANONICAL_ARMS} or a {n_layer}-letter D/M/U topology")
+    return topology
+
+
+def build_arm(arm: str, shape: ArmShape, vocab_size: int, max_len: int) -> nn.Module:
+    """Construct one arm with the shared shape."""
+    if arm == LLAMA_ARM:
+        return LlamaForCausalLM(LlamaConfig(
+            vocab_size=vocab_size, hidden_size=shape.n_embd, intermediate_size=int(shape.n_embd * shape.ff_mult),
+            num_hidden_layers=shape.n_layer, num_attention_heads=shape.n_head, num_key_value_heads=shape.n_head,
+            max_position_embeddings=max_len, tie_word_embeddings=False, use_cache=False,
+        ))
+    topology = arm_topology(arm, shape.n_layer)
+    pattern: Dict[str, Any] = (
+        {"recall_pattern": MACRO_SYNERGY, "recall_ratio": LAYER_RECALL_RATIO["U"]} if arm == MACRO_SYNERGY
+        else {"recall_pattern": "custom", "recall_ratios": [LAYER_RECALL_RATIO[c] for c in topology]}
+    )
+    head_dim = shape.n_embd // shape.n_head
+    return KilatTransformer(KilatConfig(
+        vocab_size=vocab_size, n_embd=shape.n_embd, n_layer=shape.n_layer, n_head=shape.n_head,
+        max_position_embeddings=max_len, latent_dim=int(shape.n_embd * shape.latent_ratio), use_rope=True,
+        rope_head_dim=int(head_dim * shape.rope_fraction), ffn_mode=shape.ffn_mode, ff_mult=shape.ff_mult,
+        init_scheme=shape.init_scheme,
+        tie_word_embeddings=False,  # width_scaled init requires untied embeddings; kept identical for every arm
+        use_cache=False, **pattern,
+    ))
+
+
+def parameter_counts(model: nn.Module) -> Dict[str, int]:
+    """Total, active (== total for dense arms) and non-embedding parameter counts."""
+    total = sum(p.numel() for p in model.parameters())
+    embedding = sum(p.numel() for n, p in model.named_parameters() if any(k in n for k in ("embed", "wte", "lm_head")))
+    return {"total_params": total, "active_params": total, "non_embedding_params": total - embedding}
+
+
+def tensor_bytes(obj: Any, seen: Optional[Set[tuple]] = None) -> int:
+    """Bytes of every distinct tensor reachable from ``obj`` (KV cache, latent KV, recurrent state)."""
+    seen = set() if seen is None else seen
+    if torch.is_tensor(obj):
+        key = (obj.data_ptr(), obj.numel())
+        if key in seen:
+            return 0
+        seen.add(key)
+        return obj.numel() * obj.element_size()
+    if isinstance(obj, (list, tuple)):
+        return sum(tensor_bytes(o, seen) for o in obj)
+    if isinstance(obj, dict):
+        return sum(tensor_bytes(o, seen) for o in obj.values())
+    if hasattr(obj, "__dict__"):
+        return sum(tensor_bytes(o, seen) for o in vars(obj).values())
+    return 0
+
+
+@torch.no_grad()
+def inference_state_bytes(model: nn.Module, seq_len: int, vocab_size: int, device: torch.device) -> int:
+    """Measured cache + recurrent-state bytes after a single-sequence prefill of ``seq_len`` tokens."""
+    model.eval()
+    ids = torch.randint(0, vocab_size, (1, seq_len), device=device)
+    return tensor_bytes(model(ids, use_cache=True).past_key_values)
+
+
+def inference_memory_scaling(section: MemoryScalingSection, device: torch.device) -> List[Dict[str, Any]]:
+    """Inference state MiB per arm across ``section.seq_lens`` (BF16 when supported)."""
+    dtype = torch.bfloat16 if device.type == "cuda" and torch.cuda.is_bf16_supported() else torch.float32
+    rows = []
+    for arm in section.arms:
+        model = build_arm(arm, section.shape, section.vocab_size, max(section.seq_lens)).to(device=device, dtype=dtype)
+        for seq_len in section.seq_lens:
+            state = inference_state_bytes(model, seq_len, section.vocab_size, device)
+            rows.append({"arm": arm, "seq_len": seq_len, "state_MiB": state / 2**20, "dtype": str(dtype)})
+        del model
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+    return rows

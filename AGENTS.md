@@ -30,25 +30,37 @@ Every AI coding agent operating in this repository must uphold these invariants:
 
 ## 2. Modular Skill Architecture
 
-Specialized domain knowledge is organized under `.agents/skills/`. Agents must invoke and follow the relevant skill specification when working within that domain:
+Agent guidance lives under `.agents/`:
+
+| Directory | Purpose |
+|---|---|
+| `skills/` | Domain expertise an agent loads when working in that area |
+| `agents/` | Agent definitions with a specific role and instructions |
+| `instructions/` | Rules every agent must follow |
+| `workflows/` | Step-by-step procedures for specific jobs |
 
 ```
 .agents/
-└── skills/
-    ├── core/
-    │   ├── pytorch-training/            # Autograd, loops, optimizers, schedulers, AMP, stability
-    │   ├── ml-data-engineering/         # Tokenization, sequence packing, causal masking, leak prevention
-    │   ├── training-configuration/      # Typed configs (non-dataclass safe), YAML/JSON, VRAM heuristics
-    │   ├── checkpoint-reproducibility/  # Atomic saves, full RNG restore, DDP barrier, resumption parity
-    │   ├── ml-testing/                  # Invariant tests, overfit-one-batch, gradient checks, BDD
-    │   ├── gpu-performance/             # VRAM profiling, zero-sync forward, activation checkpointing
-    │   ├── assurance-chaos-engineering/ # Gate 0 + 6-Gate pre-flight verify, Saboteur chaos injection, FlightRecorder
-    │   ├── senior-software-architecture/# Modular package boundaries, clean layering, anti-pattern eradication, CLI/test consolidation
-    │   ├── integration-architecture/    # Ecosystem bridges (HF, PEFT, TRL): thin adapters, zero-duplication, automated bundling
-    │   └── ml-security-assurance/       # OWASP LLM/ML Top 10 + NCSC Secure AI: supply chain, deserialization, Gate 0
-    ├── research/                        # Specialized architectures (MoE, MLA, Triton kernels, DDP)
-    └── product/                         # DX, documentation, release engineering
+├── skills/
+│   ├── pytorch-training/             # Autograd, loops, optimizers, schedulers, AMP, stability
+│   ├── ml-data-engineering/          # Tokenization, sequence packing, causal masking, leak prevention
+│   ├── training-configuration/       # Typed configs (non-dataclass safe), YAML/JSON, VRAM heuristics
+│   ├── checkpoint-reproducibility/   # Atomic saves, full RNG restore, DDP barrier, resumption parity
+│   ├── ml-testing/                   # Invariant tests, overfit-one-batch, gradient checks, BDD
+│   ├── gpu-performance/              # VRAM profiling, zero-sync forward, activation checkpointing
+│   ├── assurance-chaos-engineering/  # Gate 0 + 6-Gate pre-flight verify, Saboteur chaos injection, FlightRecorder
+│   ├── senior-software-architecture/ # Modular package boundaries, clean layering, anti-pattern eradication, CLI/test consolidation
+│   ├── integration-architecture/     # Ecosystem bridges (HF, PEFT, TRL): thin adapters, zero-duplication, automated bundling
+│   └── ml-security-assurance/        # OWASP LLM/ML Top 10 + NCSC Secure AI: supply chain, deserialization, Gate 0
+├── agents/                          # (empty: add a definition when a role needs one)
+├── instructions/
+│   └── project-rules.md              # Enforced rules: make check (Stop hook + CI), KLT ratchets, no local GPU runs
+└── workflows/
+    ├── code-change.md                # Read skill → callers → change + BDD test → make check/test → commit main
+    └── benchmark.md                  # Edit YAML → module + CPU test → push main → run on Colab/molab
 ```
+
+Agents must invoke and follow the relevant skill when working within its domain.
 
 ### Mandatory Architecture & Anti-Hallucination Blueprints (`docs/`)
 Before editing any Python file in `src/` or `tests/`, every agent **MUST** read the ground-truth specifications in `docs/`:

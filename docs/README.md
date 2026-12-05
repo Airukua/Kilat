@@ -19,7 +19,7 @@ This `docs/` suite serves as the **Single Source of Truth** for both human resea
 
 ## 2. Documentation Map (`docs/` & `configs/`)
 
-| Document | Core Scope & Responsibility | Related Agent Skills (`.agents/skills/core/`) |
+| Document | Core Scope & Responsibility | Related Agent Skills (`.agents/skills/`) |
 | :--- | :--- | :--- |
 | [`01_AGENT_ANTI_HALLUCINATION_CONTRACT.md`](./01_AGENT_ANTI_HALLUCINATION_CONTRACT.md) | Ground-truth `src/kilat/` module inventory (`v2.0.0`), non-`@dataclass` serialization rules, 12 forbidden agent hallucinations, and canonical public API contracts. | All 7 Core Skills |
 | [`02_MATHEMATICAL_SPEC_AND_BUGFIX_PLAN.md`](./02_MATHEMATICAL_SPEC_AND_BUGFIX_PLAN.md) | Exact mathematical derivations, IEEE-754 FP16/BF16/FP32/FP64 precision bounds, and analytical backward equations (`M-01` .. `M-07`). | `pytorch-training`, `gpu-performance`, `assurance-chaos-engineering` |

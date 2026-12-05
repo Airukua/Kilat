@@ -1,6 +1,6 @@
 # CLAUDE.md — Kilat ML Training Engineering Guidelines
 
-Welcome to Kilat. When working as an AI agent in this codebase, adhere strictly to the engineering rules defined in `AGENTS.md` and domain skills in `.agents/skills/core/`.
+Welcome to Kilat. When working as an AI agent in this codebase, adhere strictly to the engineering rules defined in `AGENTS.md` and domain skills in `.agents/skills/`.
 
 ## Essential Commands
 - **Run quality check**: `make check` (executes `ruff check src tests` and `mypy src`)
@@ -19,15 +19,15 @@ Welcome to Kilat. When working as an AI agent in this codebase, adhere strictly 
 - **Untrusted Artefacts**: `torch.load(weights_only=True)` only, no `trust_remote_code=True`, dynamic imports via `assert_trusted_module`, shard paths via `safe_join`, Hub downloads with pinned `revision` (see `SECURITY.md`).
 
 ## Skills Map
-- PyTorch Training: `.agents/skills/core/pytorch-training/SKILL.md`
-- ML Data: `.agents/skills/core/ml-data-engineering/SKILL.md`
-- Configuration: `.agents/skills/core/training-configuration/SKILL.md`
-- Checkpointing: `.agents/skills/core/checkpoint-reproducibility/SKILL.md`
-- ML Testing: `.agents/skills/core/ml-testing/SKILL.md`
-- GPU Performance: `.agents/skills/core/gpu-performance/SKILL.md`
-- Assurance & Chaos Engineering: `.agents/skills/core/assurance-chaos-engineering/SKILL.md`
-- Senior Software Architecture: `.agents/skills/core/senior-software-architecture/SKILL.md`
-- ML Security Assurance (OWASP LLM/ML Top 10, NCSC Secure AI): `.agents/skills/core/ml-security-assurance/SKILL.md`
+- PyTorch Training: `.agents/skills/pytorch-training/SKILL.md`
+- ML Data: `.agents/skills/ml-data-engineering/SKILL.md`
+- Configuration: `.agents/skills/training-configuration/SKILL.md`
+- Checkpointing: `.agents/skills/checkpoint-reproducibility/SKILL.md`
+- ML Testing: `.agents/skills/ml-testing/SKILL.md`
+- GPU Performance: `.agents/skills/gpu-performance/SKILL.md`
+- Assurance & Chaos Engineering: `.agents/skills/assurance-chaos-engineering/SKILL.md`
+- Senior Software Architecture: `.agents/skills/senior-software-architecture/SKILL.md`
+- ML Security Assurance (OWASP LLM/ML Top 10, NCSC Secure AI): `.agents/skills/ml-security-assurance/SKILL.md`
 
 ## Mandatory Anti-Hallucination & Implementation Plan (`docs/`)
 Before modifying `src/` or `tests/`, read `docs/01_AGENT_ANTI_HALLUCINATION_CONTRACT.md`, `docs/02_MATHEMATICAL_SPEC_AND_BUGFIX_PLAN.md`, `docs/03_CODEBASE_RESTRUCTURE_PLAN.md`, `docs/04_ASSURANCE_AND_CHAOS_ENGINEERING_PLAN.md`, and execute strictly in the atomic order defined in `docs/05_STEP_BY_STEP_EXECUTION_CHECKLIST.md`.

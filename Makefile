@@ -21,7 +21,7 @@ install-dev: ## Install package in editable mode with development dependencies
 	$(PIP) install -e ".[dev]"
 
 lint: ## Run ruff linter on source code
-	$(RUFF) check src
+	$(RUFF) check src tests benchmarking
 
 lint-fix: ## Run ruff linter with automatic fixes
 	$(RUFF) check --fix src
@@ -36,7 +36,7 @@ type-check: ## Run mypy type checker on source code
 	$(MYPY) src
 
 quality: ## Run SonarLint & AST Code Quality Hygiene Auditor (< 0.1s static analysis)
-	$(PYTHON) tools/sonar_auditor.py src tests
+	$(PYTHON) tools/sonar_auditor.py src tests benchmarking
 
 check: lint type-check quality ## Run standard quality checks (lint, type-check, and sonar quality audit)
 

@@ -1,0 +1,16 @@
+{
+  "hooks": {
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "\"$CLAUDE_PROJECT_DIR\"/tools/stop_check_hook.sh",
+            "timeout": 300,
+            "statusMessage": "make check"
+          }
+        ]
+      }
+    ]
+  }
+}

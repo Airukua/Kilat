@@ -10,6 +10,7 @@ for clean architecture invariants and SonarLint / SonarQube rules:
   - python:S1192 (Duplicated string literals >= 4 times)
   - python:S8513 (Chained startswith calls)
   - python:S3358 (Nested ternary expressions)
+  - KLT-LOC, KLT-HARDCODE (project ratchets, see kilat.assurance.project_rules)
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from kilat.assurance.quality import audit_codebase, audit_python_file  # noqa: E
 
 
 def main() -> int:
-    scan_dirs = ["src", "tests"] if len(sys.argv) <= 1 else sys.argv[1:]
+    scan_dirs = ["src", "tests", "benchmarking"] if len(sys.argv) <= 1 else sys.argv[1:]
     target_paths = [ROOT_DIR / d if not Path(d).is_absolute() else Path(d) for d in scan_dirs]
 
     print("=" * 70)

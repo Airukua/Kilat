@@ -9,6 +9,7 @@ for clean architecture invariants and SonarLint / SonarQube rules:
 - python:S1192 (Duplicated string literals >= 4 times)
 - python:S8513 (Chained startswith calls)
 - python:S3358 (Nested ternary expressions)
+- KLT-LOC, KLT-HARDCODE (project ratchets, see kilat.assurance.project_rules)
 """
 
 from __future__ import annotations
@@ -18,6 +19,8 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
+
+from kilat.assurance.project_rules import audit_project_rules
 
 
 @dataclass(frozen=True)
@@ -175,6 +178,9 @@ def audit_python_code(code: str, filename: str = "<string>") -> List[QualityFind
                         "Nested ternary conditional expression",
                     )
                 )
+
+    for rule, lineno, detail in audit_project_rules(code, tree, filename):
+        findings.append(QualityFinding(rule, f"{filename}:{lineno}", lineno, detail))
 
     findings.sort(key=lambda x: x.lineno)
     return findings

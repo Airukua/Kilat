@@ -112,4 +112,4 @@ Kilat's security policies and assurance gates are formally mapped to industry st
 
 ---
 
-*For additional technical details regarding security specifications and invariant derivations, refer to [.agents/skills/core/ml-security-assurance/SKILL.md](.agents/skills/core/ml-security-assurance/SKILL.md).*
+*For additional technical details regarding security specifications and invariant derivations, refer to [.agents/skills/ml-security-assurance/SKILL.md](.agents/skills/ml-security-assurance/SKILL.md).*

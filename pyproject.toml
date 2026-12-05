@@ -43,6 +43,11 @@ serving = [
     "httpx>=0.24.0",
     "pydantic>=2.0",
 ]
+benchmark = [
+    "pandas>=2.0",
+    "matplotlib>=3.7",
+    "huggingface_hub>=0.23.0",
+]
 integrations = [
     "peft>=0.10.0",
     "trl>=0.8.0",

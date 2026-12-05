@@ -23,6 +23,8 @@ from kilat.models.transformer import KilatTransformer
 from kilat.configs.model_config import KilatConfig
 from tests.shared.bdd import Scenario, Given, When, Then, And
 
+TRAINING_STATE = "training_state.pt"
+
 _FILE_TOKENIZER_JSON = "tokenizer.json"
 
 
@@ -230,17 +232,17 @@ def test_converter_config_and_weight_priorities():
                 ts_dir.mkdir()
                 cfg_small = KilatConfig(vocab_size=64, n_embd=16, n_layer=1, n_head=2)
                 model = KilatTransformer(cfg_small)
-                torch.save({"model_state_dict": model.state_dict()}, ts_dir / "training_state.pt")
+                torch.save({"model_state_dict": model.state_dict()}, ts_dir / TRAINING_STATE)
 
                 with When("loading weights from training_state.pt"):
                     loaded_m, meta = load_model_weights(model, ts_dir, device="cpu", strict=False)
                     with Then("weight source is identified as training_state.pt"):
-                        assert meta["source"] == "training_state.pt"
+                        assert meta["source"] == TRAINING_STATE
 
                 with When("loading weights with strict=True and invalid keys"):
                     invalid_ts_dir = tmp_path / "invalid_ts"
                     invalid_ts_dir.mkdir()
-                    torch.save({"model_state_dict": {"unexpected.key": torch.zeros(1)}}, invalid_ts_dir / "training_state.pt")
+                    torch.save({"model_state_dict": {"unexpected.key": torch.zeros(1)}}, invalid_ts_dir / TRAINING_STATE)
                     with Then("WeightLoadingError is raised"):
                         from kilat.inference.export_hf import WeightLoadingError
                         with pytest.raises(WeightLoadingError):
@@ -296,7 +298,7 @@ def test_hub_batched_left_and_right_padding_parity(tmp_path):
         ckpt_dir = tmp_path / "ckpt"
         ckpt_dir.mkdir()
         src_model = KilatTransformer(cfg)
-        torch.save({"model_state_dict": src_model.state_dict()}, ckpt_dir / "training_state.pt")
+        torch.save({"model_state_dict": src_model.state_dict()}, ckpt_dir / TRAINING_STATE)
         cfg_file = tmp_path / "cfg.json"
         cfg_file.write_text(json.dumps(cfg.to_dict()))
         hf_dir = tmp_path / "hf_out"

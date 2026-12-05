@@ -41,7 +41,7 @@ Runs **first** (low-cost, CPU-only, < 1 second). A mathematically correct model 
 - **Static AST scan** of the entire `kilat` package: `torch.load` without `weights_only=True`, the `pickle` family, unsafe `yaml.load`, and `numpy.load(allow_pickle=True)` → `ERR_INSECURE_DESERIALIZATION`; `trust_remote_code=True`, `eval`/`exec` → `ERR_REMOTE_CODE_EXECUTION`; `shell=True`/`os.system`/`os.popen` → `ERR_SHELL_INJECTION_RISK`.
 - **Config audit**: `tokenizer.custom_builder` / `custom_module` must be on the allowlist (`kilat.*` + `KILAT_TRUSTED_MODULES`) → `ERR_UNTRUSTED_DYNAMIC_IMPORT`.
 - **Anti-vacuous**: scan 0 file = FAIL.
-- Mapping: OWASP LLM03/LLM04, OWASP ML06/ML10, OWASP A01/A03/A08, NCSC/CISA *Guidelines for Secure AI System Development*. Details: `.agents/skills/core/ml-security-assurance/SKILL.md`.
+- Mapping: OWASP LLM03/LLM04, OWASP ML06/ML10, OWASP A01/A03/A08, NCSC/CISA *Guidelines for Secure AI System Development*. Details: `.agents/skills/ml-security-assurance/SKILL.md`.
 
 ### Gate 1: Theoretical & Initialization Sanity (`gate1_theory.py`)
 Verifies theoretical equations and initialization distributions at step 0, before any optimization step is run:
