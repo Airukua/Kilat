@@ -18,7 +18,7 @@ Goal: fair, reproducible evidence — not to make Kilat win.
 | `colab_quick_benchmark.ipynb` | Colab (free T4) | `quick.yaml` | CE agreement + throughput in FP16 (1×1024), component numerics. Exploratory only. |
 | `molab_full_benchmark.py` | molab (96 GB) | `full.yaml` | Kilat vs GPT-2 / Llama 3 / Mixtral: time-to-quality (per-model LR sweep + 3 seeds), CE ablation, memory scaling, component numerics |
 | `molab_topology_ablation.py` | molab (96 GB) | `ablation.yaml` | MQAR on 8-layer topologies: presence / ratio / placement / micro vs macro, stability |
-| `molab_length_scaling.py` | molab (96 GB) | `length_scaling.yaml` | MQAR follow-up: L = 128–1024 (KV = L/4), 12.5–100 % MLA layers and best layouts vs `llama_mha`, LRs 3e-4/1e-3/3e-3 |
+| `molab_proven_quick.py` | molab (96 GB) | `proven_quick.yaml` | Quick screen: `DDDDMMMM` at 25/50/75 % MLA vs `UUUUUUUU` on MQAR (3 LRs) and short FineWeb-Edu TTQ, one seed |
 
 ## Full benchmark: models (`full.yaml` → `models`)
 

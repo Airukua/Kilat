@@ -1,0 +1,69 @@
+# Quick check of the two layouts that were stable across LRs in the ablation sweep (L=256 KV=64): DDDDMMMM (macro,
+# Decay below MLA) and UUUUUUUU (micro, 50/50 heads). Varies only the share of MLA layers in the macro layout.
+# The same arm names are used for MQAR (8 layers) and TTQ (12 layers, same ratios) so one reference fits both.
+name: proven_quick
+output: {directory: results/proven_quick, github_repo: Airukua/Kilat}
+verdict: {reference_arm: DDDDMMMM, min_seeds: 1}
+
+models:
+  # TTQ models: ~124M, GPT-2 tokenizer, same width/recipe as full.yaml kilat_dense; only the layer layout differs.
+  DDDDDDMM:  # 25 % MLA layers: 9 Decay then 3 MLA
+    family: kilat
+    config: &kilat124m {vocab_size: 50257, n_embd: 768, n_layer: 12, n_head: 12, max_position_embeddings: 1024,
+                        recall_pattern: custom, recall_ratios: [0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1], recall_ratio: 0.5,
+                        latent_dim: 192, use_rope: true, rope_head_dim: 32, ffn_mode: dense, ff_mult: 2.6666666667,
+                        tie_word_embeddings: true, use_cache: false}
+  DDDDMMMM:  # 50 %: 6 Decay then 6 MLA
+    family: kilat
+    config: {<<: *kilat124m, recall_ratios: [0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1]}
+  DDMMMMMM:  # 75 %: 3 Decay then 9 MLA
+    family: kilat
+    config: {<<: *kilat124m, recall_ratios: [0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1]}
+  UUUUUUUU:  # every layer 50/50 heads
+    family: kilat
+    config: {<<: *kilat124m, recall_pattern: uniform, recall_ratios: null}
+
+mqar:
+  arms: [DDDDDDMM, DDDDMMMM, DDMMMMMM, UUUUUUUU]
+  arm_groups:
+    macro_ratio: [DDDDDDMM, DDDDMMMM, DDMMMMMM]  # 25/50/75 % MLA layers, Decay below MLA
+    macro_vs_micro: [DDDDMMMM, UUUUUUUU]
+  # Data, recipe and shape identical to ablation.yaml so the two reused arms reproduce its numbers.
+  shape: {n_embd: 128, n_layer: 8, n_head: 4, ff_mult: 2.0, latent_ratio: 0.25, rope_fraction: 0.5,
+          init_scheme: width_scaled, ffn_mode: dense}
+  recipe: {steps: 6250, batch_size: 256, weight_decay: 0.1, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 625}
+  vocab_size: 8192
+  grid: [[256, 64]]
+  power_a: 0.01
+  random_non_queries: true
+  n_train: 100000
+  n_val: 3000
+  n_test: 3000
+  data_seed: 0
+  sweep_lrs: [0.0003, 0.001, 0.003]  # the LRs that solved MQAR in the ablation sweep
+  sweep_seed: 0
+  seeds: [1]                         # one test seed: quick check, not a finding
+  distance_bins: [[1, 32], [33, 64], [65, 128], [129, 256]]
+  eval_chunk: 256
+  stability: {spike_window: 1000, spike_n_std: 7.0, massive_abs: 100.0, massive_ratio: 1000.0, probe_rows: 256}
+  parallel_runs: 4                   # 15-19 GiB per run in ablation.yaml
+
+time_to_quality:
+  # Short FineWeb-Edu run: 1000 x 32 x 1024 = 33M tokens per run (full.yaml: 197M). One LR (GPT-3 125M, Brown et
+  # al. 2020) and one seed; the runner always does sweep then seeds, so each model trains twice.
+  models: [DDDDDDMM, DDDDMMMM, DDMMMMMM, UUUUUUUU]
+  recipe: {steps: 1000, batch_size: 32, weight_decay: 0.1, grad_clip: 1.0, lr_floor_ratio: 0.1, warmup_steps: 50}
+  sweep_lrs: [0.0006]
+  sweep_seed: 0
+  seq_len: 1024
+  vocab_size: 50257
+  eval_every: 100
+  n_val_seqs: 256
+  seeds: [1]
+  dataset_repo: karpathy/fineweb-edu-100B-gpt2-token-shards
+  dataset_revision: a33f75d78c7f74236fb03754ec1eb3cc77507d64
+  shard_header_bytes: 1024
+
+ce_ablation: null
+memory_scaling: null
+component_numerics: null
