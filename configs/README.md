@@ -11,6 +11,19 @@ Every experiment in Kilat is driven by a single validated `MainConfig` YAML file
 | [`small_moe.yaml`](./small_moe.yaml) | 1x GPU (`8–16 GB VRAM`) | 10-layer DeepSeekMoE (8 routed, Top-2, 1 shared, `bias_free`) | `memmap` (`.npy` / `.bin`) | Single-GPU sparse MoE research & ablation (~460M params) |
 | [`standard_moe.yaml`](./standard_moe.yaml) | Multi-Node FSDP / EP (`BF16`) | 24-layer DeepSeekMoE (64 routed, Top-8, 2 shared, `d=2048`) | `memmap` with sequence packing | 54.2B parameter MoE architecture (FSDP / EP recipe target) |
 
+## Production Pre-Training Runs
+
+| Config | Model | Tokens | Launched from |
+| :--- | :--- | :--- | :--- |
+| [`pretrain_moe_150m.yaml`](./pretrain_moe_150m.yaml) | 150M DeepSeekMoE (66.5M active), macro_synergy | 10B (FineWeb-Edu `.npy` memmap) | `kilat train` (the released 150M-Kilat-SMALL-10B) |
+| [`pretrain_moe_150m_100b.yaml`](./pretrain_moe_150m_100b.yaml) | same 150M model | 100B (karpathy FineWeb-Edu `.bin` shards) | [`notebooks/pretraining/kilat_moe_150m_relay_marimo.py`](../notebooks/pretraining/kilat_moe_150m_relay_marimo.py) |
+| [`pretrain_moe_500m.yaml`](./pretrain_moe_500m.yaml) | 500M DeepSeekMoE (~131M active) | 30B / 60B (same shards) | [`notebooks/kilat_moe_500m_relay_marimo.py`](../notebooks/kilat_moe_500m_relay_marimo.py) (fetches this file by path: do not move it while the run is active) |
+
+## Subfolders
+
+- [`benchmark/`](./benchmark): benchmark and ablation configs read by [`benchmarking/`](../benchmarking/README.md) notebooks.
+- [`certification/`](./certification): assurance certification configs (smoke test, full frontier run).
+
 ## Running & Overriding Configs via CLI
 
 Any nested field can be overridden at launch time using `--override section.key=value` without duplicating YAML files:
