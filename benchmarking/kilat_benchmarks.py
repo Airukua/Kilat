@@ -118,6 +118,25 @@ def _step_loss(family: str, model: Any, ids: torch.Tensor, ce_mode: str) -> torc
     return loss
 
 
+def _run_one_step(
+    family: str,
+    model: Any,
+    ids: torch.Tensor,
+    ce_mode: str,
+    opt: torch.optim.Optimizer,
+    scaler: torch.amp.GradScaler,
+    device_type: str,
+    amp_dtype: torch.dtype,
+    amp_enabled: bool,
+) -> None:
+    opt.zero_grad(set_to_none=True)
+    with torch.autocast(device_type, dtype=amp_dtype, enabled=amp_enabled):
+        loss = _step_loss(family, model, ids, ce_mode)
+    scaler.scale(loss).backward()
+    scaler.step(opt)
+    scaler.update()
+
+
 def run_4cell_benchmark(
     batch_size: int = 1,
     seq_len: int = 2048,
@@ -148,23 +167,15 @@ def run_4cell_benchmark(
             gen = torch.Generator(device="cpu").manual_seed(271 + batch_size * 10000 + seq_len)
             ids = torch.randint(0, 50257, (batch_size, seq_len), generator=gen).to(device)
 
-            def _one_step() -> None:
-                opt.zero_grad(set_to_none=True)
-                with torch.autocast(device.type, dtype=amp_dtype, enabled=amp_enabled):
-                    loss = _step_loss(family, model, ids, ce_mode)
-                scaler.scale(loss).backward()
-                scaler.step(opt)
-                scaler.update()
-
             for _ in range(warmup_steps):
-                _one_step()
+                _run_one_step(family, model, ids, ce_mode, opt, scaler, device.type, amp_dtype, amp_enabled)
             _sync_cuda()
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
 
             t0 = time.perf_counter()
             for _ in range(measure_steps):
-                _one_step()
+                _run_one_step(family, model, ids, ce_mode, opt, scaler, device.type, amp_dtype, amp_enabled)
             _sync_cuda()
             dt = time.perf_counter() - t0
 
