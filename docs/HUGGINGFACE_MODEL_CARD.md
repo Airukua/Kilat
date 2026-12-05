@@ -129,8 +129,6 @@ for prompt in prompts:
         repetition_penalty=1.18,
         no_repeat_ngram_size=3,
         use_cache=True,
-        eos_token_id=tokenizer.eos_token_id,
-        pad_token_id=tokenizer.eos_token_id,
     )
     
     generated_text = tokenizer.decode(outputs[0], skip_special_tokens=True)
