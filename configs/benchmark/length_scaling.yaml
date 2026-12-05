@@ -1,0 +1,43 @@
+# Length scaling + MLA ratio (molab). Follow-up to ablation.yaml: its sweep at L=256 KV=64 showed every arm except
+# all-Decay solves MQAR at some LR in 3e-4..3e-3 and all diverge at >= 1e-2, so this run narrows the LR grid and
+# instead varies length (KV = L/4: constant query density, more pairs to store) and the share of MLA layers.
+# Letters per layer: D = all Decay, M = all MLA, U = 50/50 heads in the layer. llama_mha is the reference.
+name: length_scaling
+output: {directory: results/length_scaling, github_repo: Airukua/Kilat}
+verdict: {reference_arm: llama_mha, min_seeds: 3}
+models: {}
+
+mqar:
+  arms: [DDDDDDDM, DDDMDDDM, MDMDMDMD, DMMMDMMM, MMMMMMMM, DDDDMMMM, UUUUUUUU, llama_mha]
+  arm_groups:
+    ratio_vs_llama: [DDDDDDDM, DDDMDDDM, MDMDMDMD, DMMMDMMM, MMMMMMMM, llama_mha]  # 12.5/25/50/75/100 % M layers
+    best_layouts_vs_llama: [UUUUUUUU, DDDDMMMM, MDMDMDMD, llama_mha]  # widest LR windows in the L=256 sweep
+  # Data, recipe and shape identical to ablation.yaml so results are comparable at L=256.
+  shape: {n_embd: 128, n_layer: 8, n_head: 4, ff_mult: 2.0, latent_ratio: 0.25, rope_fraction: 0.5,
+          init_scheme: width_scaled, ffn_mode: dense}
+  recipe: {steps: 6250, batch_size: 256, weight_decay: 0.1, grad_clip: 1.0, lr_floor_ratio: 0.05, warmup_steps: 625}
+  vocab_size: 8192
+  grid: [[128, 32], [256, 64], [512, 128], [1024, 256]]
+  power_a: 0.01
+  random_non_queries: true
+  n_train: 100000
+  n_val: 3000
+  n_test: 3000
+  data_seed: 0
+  sweep_lrs: [0.0003, 0.001, 0.003]  # the only LRs that solved anything in the ablation sweep
+  sweep_seed: 0
+  seeds: [0, 1, 2]
+  distance_bins: [[1, 32], [33, 64], [65, 128], [129, 256], [257, 512], [513, 1024]]
+  eval_chunk: 256
+  stability:
+    spike_window: 1000
+    spike_n_std: 7.0
+    massive_abs: 100.0
+    massive_ratio: 1000.0
+    probe_rows: 256
+  parallel_runs: 2  # L=1024 needs more memory than ablation.yaml's 19 GiB per run: run the VRAM fit check, then raise
+
+time_to_quality: null
+ce_ablation: null
+memory_scaling: null
+component_numerics: null
