@@ -19,7 +19,7 @@ MAX_FILE_LINES = 400
 KNOWN_LONG_FILES: Dict[str, int] = {
     "src/kilat/assurance/chaos/hf_scenarios.py": 438,
     "src/kilat/assurance/chaos/scenarios.py": 443,
-    "src/kilat/cli.py": 789,
+    "src/kilat/cli.py": 787,
     "src/kilat/configs/main_config.py": 855,
     "src/kilat/configs/model_config.py": 579,
     "src/kilat/configs/tokenizer_config.py": 726,
@@ -32,7 +32,7 @@ KNOWN_LONG_FILES: Dict[str, int] = {
     "src/kilat/engine/checkpoint.py": 1049,
     "src/kilat/engine/integrations.py": 1089,
     "src/kilat/engine/scheduler.py": 931,
-    "src/kilat/engine/trainer.py": 1407,
+    "src/kilat/engine/trainer.py": 1395,
     "src/kilat/inference/beam_search.py": 599,
     "src/kilat/inference/export_hf.py": 814,
     "src/kilat/inference/generation_mixin.py": 687,
