@@ -34,6 +34,7 @@ mqar:
     massive_abs: 100.0      # Sun et al. 2024: |activation| > 100 ...
     massive_ratio: 1000.0   # ... and >= 1000 x the median |activation| of its hidden state
     probe_rows: 256         # eval rows for the initial loss l0 and the post-training probes
+  parallel_runs: 4          # runs at once on the 96 GB GPU; see vram_fit_check 'fits_parallel'
 
 time_to_quality:
   arms: [all_decay, all_mla, uniform_mixed, macro_synergy, llama_mha]

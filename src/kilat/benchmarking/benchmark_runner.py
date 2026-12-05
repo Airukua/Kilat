@@ -21,6 +21,7 @@ from kilat.benchmarking.recipe import autocast_setting, build_optimizer, optimiz
 from kilat.benchmarking.time_to_quality import load_fineweb_tokens, next_token_nll, run_time_to_quality
 
 FIT_CHECK_STEPS = 3  # 1 warm-up + 2 timed: enough for a wall-time estimate, cheap next to any phase
+FIT_CHECK_USABLE_FRAC = 0.85  # share of device memory planned for concurrent runs (rest: allocator cache, contexts)
 
 
 @dataclass
@@ -175,14 +176,14 @@ def vram_fit_check(run: BenchmarkRun) -> Any:
     if cfg.mqar is not None:
         m = cfg.mqar
         phases.append(("mqar", m.arms, m.shape, m.recipe, m.vocab_size, max(L for L, _ in m.grid),
-                       len(m.grid) * (len(m.sweep_lrs) + len(m.seeds))))
+                       len(m.grid) * (len(m.sweep_lrs) + len(m.seeds)), m.parallel_runs))
     if cfg.time_to_quality is not None:
         t = cfg.time_to_quality
-        phases.append(("time_to_quality", t.arms, t.shape, t.recipe, t.vocab_size, t.seq_len, len(t.seeds)))
+        phases.append(("time_to_quality", t.arms, t.shape, t.recipe, t.vocab_size, t.seq_len, len(t.seeds), 1))
     cuda = run.device.type == "cuda"
     total = torch.cuda.get_device_properties(run.device).total_memory / 2**30 if cuda else float("nan")
     use_amp, amp_dtype, _ = autocast_setting(run.device)
-    for phase, arm_names, shape, recipe, vocab, seq_len, n_runs in phases:
+    for phase, arm_names, shape, recipe, vocab, seq_len, n_runs, parallel in phases:
         for arm in arm_names:
             row: Dict[str, Any] = {"phase": phase, "arm": arm, "batch_size": recipe.batch_size, "seq_len": seq_len,
                                    "peak_gib": float("nan"), "device_gib": total, "s_per_step": float("nan"),
@@ -207,7 +208,7 @@ def vram_fit_check(run: BenchmarkRun) -> Any:
                         torch.cuda.synchronize()
                     times.append(time.perf_counter() - start)
                 row["s_per_step"] = sum(times[1:]) / len(times[1:])
-                row["est_hours_upper"] = row["s_per_step"] * recipe.steps * n_runs / 3600
+                row["est_hours_upper"] = hours = row["s_per_step"] * recipe.steps * n_runs / 3600
                 if cuda:
                     row["peak_gib"] = torch.cuda.max_memory_allocated() / 2**30
             except torch.OutOfMemoryError:
@@ -217,7 +218,13 @@ def vram_fit_check(run: BenchmarkRun) -> Any:
                 if cuda:
                     torch.cuda.empty_cache()
             row["used_frac"] = row["peak_gib"] / total
+            # Allocator cache and fragmentation sit above max_memory_allocated: keep a margin per GPU.
+            row["fits_parallel"] = int(FIT_CHECK_USABLE_FRAC * total // row["peak_gib"]) if cuda else 1
+            row["parallel_runs"] = parallel
+            hours = row["est_hours_upper"]
+            row["est_hours_parallel"] = hours / parallel  # optimistic: perfect overlap
             rows.append(row)
-            print(f"[fit] {phase} {arm} B={recipe.batch_size} L={seq_len}: {row['peak_gib']:.1f} / {total:.1f} GiB, "
-                  f"<= {row['est_hours_upper']:.1f} h for {n_runs} runs, {row['status']}")
+            print(f"[fit] {phase} {arm} B={recipe.batch_size} L={seq_len}: {row['peak_gib']:.1f} / {total:.1f} GiB "
+                  f"(fits {row['fits_parallel']} at once), {n_runs} runs: <= {hours:.1f} h sequential, "
+                  f"~{row['est_hours_parallel']:.1f} h with parallel_runs={parallel}, {row['status']}")
     return pd.DataFrame(rows)

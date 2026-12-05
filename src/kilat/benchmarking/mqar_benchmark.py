@@ -8,7 +8,7 @@ from __future__ import annotations
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, Iterator, List, Sequence, Tuple
 
 import torch
 import torch.nn as nn
@@ -178,37 +178,68 @@ def train_mqar_arm(arm: str, splits: MQARSplits, section: MQARSection, seed: int
     return row
 
 
+Task = Tuple[str, MQARSplits, MQARSection, int, float, str, torch.device]
+
+
+def _train_task(task: Task) -> Dict[str, Any]:
+    return train_mqar_arm(*task)
+
+
+def run_tasks(tasks: List[Task], parallel_runs: int) -> Iterator[Dict[str, Any]]:
+    """Yield one result row per task, in task order, running up to ``parallel_runs`` at once on the same GPU.
+
+    Each run seeds itself (``set_seed``) in its own process, so rows equal a sequential run. Small models leave
+    most of a large GPU idle; concurrent runs fill it without changing batch size, steps or any other recipe value.
+    """
+    if parallel_runs == 1 or len(tasks) <= 1:
+        yield from map(_train_task, tasks)
+        return
+    for sp in {id(t[1]): t[1] for t in tasks}.values():  # one shared-memory copy, not one pickle per task
+        for tensor in (*sp.train, *sp.val, *sp.test):
+            tensor.share_memory_()
+    with torch.multiprocessing.get_context("spawn").Pool(parallel_runs) as pool:
+        yield from pool.imap(_train_task, tasks)
+
+
 def sweep_learning_rates(section: MQARSection, splits: Sequence[MQARSplits], out_csv: Path, env: Dict[str, Any],
                          device: torch.device) -> BestLR:
     """Best LR per (arm, seq_len, kv_pairs) on the val split: max accuracy, tie -> lower loss."""
+    # LR-major order: runs that execute together are different arms, so their memory peaks differ.
+    tasks: List[Task] = [(arm, sp, section, section.sweep_seed, lr, "val", device)
+                         for sp in splits for lr in section.sweep_lrs for arm in section.arms]
+    by_cell: Dict[Tuple[str, int, int], List[Dict[str, Any]]] = {}
+    for row in run_tasks(tasks, section.parallel_runs):
+        append_rows_csv([row], out_csv, env)
+        by_cell.setdefault((row["arm"], row["seq_len"], row["kv_pairs"]), []).append(row)
+        print(f"[sweep] {row['arm']} L={row['seq_len']} KV={row['kv_pairs']} lr={row['lr']:g}: "
+              f"acc={row.get('val_acc', float('nan')):.3f} {row['status']} {row['error']}")
     best: BestLR = {}
-    for sp in splits:
-        for arm in section.arms:
-            rows = [train_mqar_arm(arm, sp, section, section.sweep_seed, lr, "val", device) for lr in section.sweep_lrs]
-            append_rows_csv(rows, out_csv, env)
-            ok = [r for r in rows if r["status"] == "ok"]
-            if ok:
-                best[(arm, sp.seq_len, sp.num_kv_pairs)] = max(ok, key=lambda r: (r["val_acc"], -r["val_loss"]))["lr"]
-            print(f"[sweep] {arm} L={sp.seq_len} KV={sp.num_kv_pairs}: "
-                  + ", ".join(f"lr={r['lr']:g} acc={r.get('val_acc', float('nan')):.3f} {r['status']}" for r in rows))
+    for cell, rows in by_cell.items():
+        ok = [r for r in rows if r["status"] == "ok"]
+        if ok:
+            best[cell] = max(ok, key=lambda r: (r["val_acc"], -r["val_loss"]))["lr"]
     return best
 
 
 def run_mqar_grid(section: MQARSection, splits: Sequence[MQARSplits], best_lr: BestLR, out_csv: Path,
                   env: Dict[str, Any], device: torch.device) -> List[Dict[str, Any]]:
     """Final runs on the test split; an arm whose sweep fully failed is recorded as failed, not skipped."""
-    rows = []
+    rows, tasks = [], []
     for sp in splits:
-        for arm in section.arms:
-            lr = best_lr.get((arm, sp.seq_len, sp.num_kv_pairs))
-            for seed in section.seeds:
-                row = (train_mqar_arm(arm, sp, section, seed, lr, "test", device) if lr is not None else
-                       {"experiment": "mqar", "arm": arm, "seed": seed, "seq_len": sp.seq_len,
-                        "kv_pairs": sp.num_kv_pairs, "status": "failed", "error": "no successful LR in sweep"})
-                append_rows_csv([row], out_csv, env)
-                rows.append(row)
-                print(f"[grid] {arm} L={sp.seq_len} KV={sp.num_kv_pairs} seed={seed}: "
-                      f"acc={row.get('test_acc', float('nan')):.4f} {row['status']} {row.get('error', '')}")
+        for seed in section.seeds:
+            for arm in section.arms:
+                lr = best_lr.get((arm, sp.seq_len, sp.num_kv_pairs))
+                if lr is not None:
+                    tasks.append((arm, sp, section, seed, lr, "test", device))
+                else:
+                    rows.append({"experiment": "mqar", "arm": arm, "seed": seed, "seq_len": sp.seq_len,
+                                 "kv_pairs": sp.num_kv_pairs, "status": "failed", "error": "no successful LR in sweep"})
+    append_rows_csv(rows, out_csv, env)
+    for row in run_tasks(tasks, section.parallel_runs):
+        append_rows_csv([row], out_csv, env)
+        rows.append(row)
+        print(f"[grid] {row['arm']} L={row['seq_len']} KV={row['kv_pairs']} seed={row['seed']}: "
+              f"acc={row.get('test_acc', float('nan')):.4f} {row['status']} {row['error']}")
     return rows
 
 

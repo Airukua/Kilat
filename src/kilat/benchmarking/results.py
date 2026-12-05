@@ -40,19 +40,31 @@ def environment_record(config_name: str) -> Dict[str, Any]:
 
 
 def append_rows_csv(rows: Iterable[Dict[str, Any]], path: Path, env: Dict[str, Any]) -> None:
-    """Append rows (plus env columns) so a long run that crashes keeps everything finished so far."""
+    """Append rows (plus env columns) so a long run that crashes keeps everything finished so far.
+
+    A row with columns the file lacks (e.g. the first ok run after a failed one) widens the header: the file is
+    rewritten atomically (temp file + rename) with the union of columns, earlier rows keep empty cells.
+    """
     rows = [{**r, **env} for r in rows]
     if not rows:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     fields = list(dict.fromkeys(k for r in rows for k in r))
-    exists = path.exists()
-    if exists:
-        with path.open() as f:
-            header = next(csv.reader(f))
+    if path.exists():
+        with path.open(newline="") as f:
+            reader = csv.DictReader(f)
+            header, old_rows = list(reader.fieldnames or []), list(reader)
         if set(fields) - set(header):
-            raise ValueError(f"{path}: new columns {set(fields) - set(header)}; write to a new file")
+            union = header + [k for k in fields if k not in header]
+            tmp = path.with_suffix(path.suffix + ".tmp")
+            with tmp.open("w", newline="") as f:
+                writer = csv.DictWriter(f, fieldnames=union, restval="")
+                writer.writeheader()
+                writer.writerows(old_rows + rows)
+            os.replace(tmp, path)
+            return
         fields = header
+    exists = path.exists()
     with path.open("a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields, restval="")
         if not exists:

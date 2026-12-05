@@ -70,6 +70,23 @@ def test_mqar_arm_trains_and_a_bad_arm_is_recorded_as_failed() -> None:
             assert bad["status"] == "failed" and "DXD" in bad["error"]
 
 
+def test_parallel_runs_match_sequential_runs() -> None:
+    section, splits = _config().mqar, _splits()
+    assert section is not None
+    arm_names = ("DD", section.arms[0], "DXD")  # arms[0] is macro_synergy in the tiny config
+    tasks = [(arm, splits, section, 0, 1e-3, "val", CPU) for arm in arm_names]
+    with Scenario("concurrent runs change wall time, not results"):
+        with When("the same tasks run sequentially and in a 2-process spawn pool"):
+            sequential = list(mqar_benchmark.run_tasks(tasks, 1))
+            parallel = list(mqar_benchmark.run_tasks(tasks, 2))
+        with Then("rows come back in task order with identical metrics, failures included"):
+            assert tuple(r["arm"] for r in parallel) == arm_names
+            for s, p in zip(sequential, parallel):
+                assert s["status"] == p["status"] and s.keys() == p.keys()
+                for key in {"val_acc", "val_loss", "init_loss", "grad_norm_max"} & s.keys():
+                    assert s[key] == pytest.approx(p[key], rel=1e-5)
+
+
 def _results(diffs: list, n_seeds: int) -> pd.DataFrame:
     rows = [{"seq_len": 32, "arm": "ref", "seed": s, "status": "ok", "acc": 0.5 + 0.01 * s} for s in range(n_seeds)]
     for arm, d in diffs:
@@ -95,13 +112,17 @@ def test_verdict_logic() -> None:
             assert few.set_index("arm").loc["far", "verdict"] == "insufficient seeds"
 
 
-def test_csv_schema_drift_raises(tmp_path: Path) -> None:
+def test_csv_widens_header_without_losing_rows(tmp_path: Path) -> None:
     path = tmp_path / "r.csv"
-    append_rows_csv([{"a": 1}], path, ENV)
-    append_rows_csv([{"a": 2}], path, ENV)
-    with pytest.raises(ValueError, match="new columns"):
-        append_rows_csv([{"a": 3, "b": 4}], path, ENV)
-    assert len(pd.read_csv(path)) == 2
+    with Scenario("a failed run first, then an ok run with more columns"):
+        with When("both are appended"):
+            append_rows_csv([{"arm": "a", "status": "failed"}], path, ENV)
+            append_rows_csv([{"arm": "b", "status": "ok", "acc": 0.9}], path, ENV)
+            append_rows_csv([{"arm": "c", "status": "ok", "acc": 0.8}], path, ENV)
+        with Then("every row is kept and the header is the union"):
+            df = pd.read_csv(path)
+            assert list(df["arm"]) == ["a", "b", "c"] and "acc" in df.columns
+            assert pd.isna(df.loc[0, "acc"]) and df.loc[1, "acc"] == 0.9
 
 
 def _run(tmp_path: Path) -> BenchmarkRun:

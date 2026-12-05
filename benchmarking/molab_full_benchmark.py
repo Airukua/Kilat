@@ -47,8 +47,8 @@ def _(mo):
 def _(fit_btn, mo, run, vram_fit_check):
     mo.stop(not fit_btn.value)
     _fit = vram_fit_check(run)
-    mo.vstack([mo.md("## VRAM fit check (`used_frac` near 1.0 = GPU filled; `oom` = shrink batch in the YAML)"),
-               _fit, mo.md(f"**Upper bound, MQAR + time-to-quality: {_fit['est_hours_upper'].sum():.1f} h**")])
+    mo.vstack([mo.md("## VRAM fit check (`fits_parallel` = runs that fit at once; set `mqar.parallel_runs` up to the smallest value)"),
+               _fit, mo.md(f"**Upper bound, MQAR + time-to-quality: {_fit['est_hours_upper'].sum():.1f} h sequential, ~{_fit['est_hours_parallel'].sum():.1f} h with parallel_runs (optimistic)**")])
     return
 
 

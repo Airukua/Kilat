@@ -23,6 +23,7 @@ _TINY: Dict[str, Any] = {
         "seeds": [0, 1], "distance_bins": [[1, 8], [9, 32]], "eval_chunk": 16,
         "stability": {"spike_window": 2, "spike_n_std": 7.0, "massive_abs": 100.0, "massive_ratio": 1000.0,
                       "probe_rows": 16},
+        "parallel_runs": 1,
     },
     "time_to_quality": {
         "arms": [_MACRO, "llama_mha"], "shape": _SHAPE, "recipe": {**_RECIPE, "batch_size": 2},

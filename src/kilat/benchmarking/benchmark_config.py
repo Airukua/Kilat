@@ -71,6 +71,7 @@ class MQARSection:
     distance_bins: List[List[int]]
     eval_chunk: int
     stability: StabilityMetrics
+    parallel_runs: int  # independent runs executed at once on one GPU (runtime only; results unchanged)
 
 
 @dataclass
@@ -186,6 +187,7 @@ def validate_benchmark_config(cfg: BenchmarkConfig) -> None:
             _require(4 * kv <= seq_len and m.vocab_size // 2 > kv,
                      f"mqar.grid [{seq_len}, {kv}]: needs seq_len >= 4*kv and vocab_size//2 > kv")
         _require(0 < m.power_a < 1, "mqar.power_a must be in (0, 1)")
+        _require(m.parallel_runs >= 1, "mqar.parallel_runs must be >= 1")
         st = m.stability
         _require(min(st.spike_window, st.spike_n_std, st.massive_abs, st.massive_ratio, st.probe_rows) > 0,
                  "mqar.stability values must be positive")
