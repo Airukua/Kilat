@@ -148,6 +148,8 @@ class TrainingArguments:
         # I/O
         resume_from_checkpoint: Optional[str] = kwargs.pop("resume_from_checkpoint", None)
         reset_dataloader_on_resume: bool = kwargs.pop("reset_dataloader_on_resume", False)
+        stop_at_data_end: bool = kwargs.pop("stop_at_data_end", False)
+        auto_micro_batch: bool = kwargs.pop("auto_micro_batch", False)
         max_duration_hours: Optional[float] = kwargs.pop("max_duration_hours", None)
         save_checkpoints: bool = kwargs.pop("save_checkpoints", True)
         atomic_checkpoint: bool = kwargs.pop("atomic_checkpoint", True)
@@ -224,6 +226,8 @@ class TrainingArguments:
         self.output_dir = output_dir
         self.resume_from_checkpoint = resume_from_checkpoint
         self.reset_dataloader_on_resume = bool(reset_dataloader_on_resume)
+        self.stop_at_data_end = bool(stop_at_data_end)  # save + exit when data runs out
+        self.auto_micro_batch = bool(auto_micro_batch)  # largest micro batch that fits VRAM
         self.max_duration_hours: Optional[float] = (
             None if max_duration_hours is None else float(max_duration_hours)
         )
@@ -301,6 +305,8 @@ class TrainingArguments:
             "output_dir": self.output_dir,
             "resume_from_checkpoint": self.resume_from_checkpoint,
             "reset_dataloader_on_resume": self.reset_dataloader_on_resume,
+            "stop_at_data_end": self.stop_at_data_end,
+            "auto_micro_batch": self.auto_micro_batch,
             "max_duration_hours": self.max_duration_hours,
             "save_checkpoints": self.save_checkpoints,
             "atomic_checkpoint": self.atomic_checkpoint,

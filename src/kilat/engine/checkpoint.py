@@ -162,9 +162,12 @@ def write_checkpoint_manifest(
     checkpoint_dir: str | Path,
     step: Optional[int] = None,
     tag: Optional[str] = None,
+    epoch: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Write ``checkpoint_manifest.json`` recording SHA-256 and byte sizes of all checkpoint artifacts."""
+    """Write ``checkpoint_manifest.json`` (SHA-256 + sizes); None step/tag/epoch keep an existing manifest's values."""
     ckpt_root = Path(checkpoint_dir)
+    old_path = ckpt_root / CHECKPOINT_MANIFEST_NAME
+    prior: dict[str, Any] = json.loads(old_path.read_text(encoding="utf-8")) if old_path.is_file() else {}
     files_meta: dict[str, dict[str, Any]] = {}
     for item in sorted(ckpt_root.rglob("*")):
         if item.is_file() and item.name != CHECKPOINT_MANIFEST_NAME:
@@ -172,12 +175,9 @@ def write_checkpoint_manifest(
             sha, size_b = compute_file_sha256(item)
             files_meta[rel] = {"sha256": sha, "size_bytes": size_b}
 
-    manifest = {
-        "schema_version": "1.0",
-        "step": step,
-        "tag": tag,
-        "files": files_meta,
-    }
+    keep = {"step": step, "tag": tag, "epoch": epoch}  # epoch = relay data block, read back on resume
+    manifest = {"schema_version": "1.0", **{k: prior.get(k) if v is None else v for k, v in keep.items()},
+                "files": files_meta}
     with open(ckpt_root / CHECKPOINT_MANIFEST_NAME, "w", encoding="utf-8") as f:
         json.dump(manifest, f, indent=2)
     return manifest
@@ -617,7 +617,7 @@ def save_checkpoint(
         torch.save(training_state, os.path.join(temp_path, "training_state.pt"))
 
         # 5. Write SHA-256 checkpoint_manifest.json before atomic commit
-        write_checkpoint_manifest(temp_path, step=step, tag=tag)
+        write_checkpoint_manifest(temp_path, step=state.global_step, tag=tag, epoch=state.epoch)
 
         # 6. Atomic commit: replace final directory with temporary one
         if atomic:

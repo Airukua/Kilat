@@ -145,3 +145,47 @@ def test_trainer_max_duration_graceful_stop_and_shard_reset_resume(tmp_path: Pat
 
     assert state2.global_step == 6
     assert (out_dir / "checkpoint-final").is_dir()
+
+
+def test_trainer_stops_at_data_end_and_next_block_resumes_from_its_first_batch(tmp_path: Path) -> None:
+    import json
+
+    from kilat.configs.model_config import KilatConfig
+    from kilat.models.transformer import KilatTransformer
+
+    tiny_cfg = KilatConfig(vocab_size=32, n_embd=16, n_layer=1, n_head=2, latent_dim=8,
+                           max_position_embeddings=16, use_rope=False, ffn_mode="dense")
+
+    def _loader(offset: int, batch_size: int = 2) -> DataLoader:
+        samples = [{"input_ids": torch.arange(offset + i, offset + i + 8) % 32,
+                    "labels": (torch.arange(offset + i, offset + i + 8) + 1) % 32} for i in range(12)]
+        return DataLoader(samples, batch_size=batch_size, shuffle=False)
+
+    out_dir = tmp_path / "blocks"
+
+    def _args(**kw: object) -> TrainingArguments:
+        return TrainingArguments(output_dir=str(out_dir), training_mode="steps", max_steps=10, precision="fp32",
+                                 logging_steps=100, eval_steps=0, save_steps=100, gradient_accumulation_steps=2,
+                                 stop_at_data_end=True, save_checkpoints=True, seed=42, **kw)
+
+    # Block 0: 12 samples / batch 2 / accum 2 = 3 steps, then the data runs out
+    state = KilatTrainer(KilatTransformer(tiny_cfg), _args(), _loader(0)).train()
+    assert state.global_step == 3 and int(state.epoch) == 1
+    manifest = json.loads((out_dir / "checkpoint-3" / "checkpoint_manifest.json").read_text())
+    assert manifest["step"] == 3 and manifest["epoch"] == 1.0
+    assert not (out_dir / "checkpoint-final").exists()
+
+    # Block 1: exact resume, starts at the new block's first batch and stops at its end
+    t2 = KilatTrainer(KilatTransformer(tiny_cfg), _args(resume_from_checkpoint=str(out_dir / "checkpoint-3")),
+                      _loader(100))
+    state2 = t2.train()
+    assert state2.global_step == 6 and int(state2.epoch) == 2
+
+    # A different micro batch on resume fast-forwards the same number of samples
+    from kilat.engine.checkpoint import capture_rng_state
+
+    t3 = KilatTrainer(KilatTransformer(tiny_cfg), _args(), _loader(0, batch_size=4))
+    for saved, expected in (({"micro_batch": 2}, 3), ({}, 6)):
+        object.__setattr__(t3.state, "_resumed_dataloader_state",
+                           {"epoch_iter_rng_state": capture_rng_state(), "batches_in_current_cycle": 6, **saved})
+        assert t3._open_data_iter()[1] == expected

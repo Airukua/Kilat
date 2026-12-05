@@ -23,9 +23,10 @@ def _():
 
     mo.md(
             "# ⚡ Kilat 150M MoE relay pre-training — FineWeb-Edu 100B (private HF sync)\n\n"
-            "Satu sesi = tarik `checkpoint-latest` dari repo HF privat (SHA-256 diverifikasi), unduh hanya shard "
-            "`karpathy/fineweb-edu-100B-gpt2-token-shards` untuk sesi ini, latih sampai batas jam, lalu dorong "
-            "checkpoint di latar belakang. Sesi berikutnya: naikkan **Nomor Sesi** dan klik lagi."
+            "Klik 🚀 setiap sesi, tanpa nomor sesi atau pengaturan shard. Notebook menarik `checkpoint-latest` dari "
+            "repo HF privat (SHA-256 diverifikasi), membaca posisi data dari checkpoint itu, mengunduh blok shard "
+            "yang sedang dipakai, melanjutkan dari batch terakhir, lalu pindah ke blok berikutnya sampai batas jam. "
+            "Micro batch dipilih otomatis sesuai VRAM; file checkpoint lama di HF dihapus setelah tiap upload."
     )
     return RELAY_PRESETS, mo
 
@@ -39,7 +40,7 @@ def _(RELAY_PRESETS, mo):
     import torch
 
     from kilat.configs.main_config import MainConfig
-    from kilat.engine.relay import sessions_needed
+    from kilat.engine.relay import n_blocks
     from kilat.assurance.gates.gate1_theory import _estimate_active_parameters  # canonical MoE active count
     from kilat.models.transformer import KilatTransformer
 
@@ -58,7 +59,7 @@ def _(RELAY_PRESETS, mo):
         f"- `n_layer={cfg.model.n_layer}`, `n_head={cfg.model.n_head}`, `n_embd={cfg.model.n_embd}`, "
         f"MoE {cfg.model.num_experts} routed (top-{cfg.model.active_experts}) + {cfg.model.num_shared_experts} shared\n"
         f"- Parameter: `{_total / 1e6:.1f}M` total, `{_active / 1e6:.1f}M` aktif per token\n"
-        f"- Shard per sesi default `{preset.shards_per_session}` → `{sessions_needed(preset.shards_per_session)}` sesi untuk semua shard"
+        f"- Data: `{n_blocks(preset.shards_per_block)}` blok × `{preset.shards_per_block}` shard (posisi tersimpan di checkpoint)"
     )
     return config_path, os, preset
 
@@ -67,38 +68,33 @@ def _(RELAY_PRESETS, mo):
 def _(mo, os, preset):
     hf_repo_ui = mo.ui.text(value=preset.hf_repo, label="Private HF checkpoint repo")
     hf_token_ui = mo.ui.text(value=os.environ.get("HF_TOKEN", ""), kind="password", label="HF write token")
-    session_ui = mo.ui.number(value=1, start=1, stop=64, step=1, label="Nomor sesi")
-    shards_ui = mo.ui.number(value=preset.shards_per_session, start=10, stop=300, step=10, label="Shard per sesi (100M token/shard)")
     hours_ui = mo.ui.number(value=10.8, start=0.5, stop=11.5, step=0.2, label="Graceful stop (jam, ≤10.8 untuk cap 12 jam)")
     tokens_ui = mo.ui.dropdown(options=preset.token_options_b, value=next(iter(preset.token_options_b)), label="Target token")
-    tier_ui = mo.ui.dropdown(options={"Auto (berdasarkan VRAM)": "auto", **{k: k for k in preset.batch_tiers}},
-                             value="Auto (berdasarkan VRAM)", label="Micro-batch x grad accum")
     compile_ui = mo.ui.checkbox(value=True, label="torch.compile per block (SM ≥ 8.0)")
-    run_btn = mo.ui.run_button(label="🚀 Pull checkpoint + unduh shard + latih sesi ini")
+    run_btn = mo.ui.run_button(label="🚀 Lanjutkan training dari checkpoint terakhir")
     mo.vstack([mo.hstack([hf_repo_ui, hf_token_ui], justify="start"),
-               mo.hstack([session_ui, shards_ui, hours_ui], justify="start"),
-               mo.hstack([tokens_ui, tier_ui, compile_ui], justify="start"), run_btn])
-    return compile_ui, hf_repo_ui, hf_token_ui, hours_ui, run_btn, session_ui, shards_ui, tier_ui, tokens_ui
+               mo.hstack([hours_ui, tokens_ui, compile_ui], justify="start"), run_btn])
+    return compile_ui, hf_repo_ui, hf_token_ui, hours_ui, run_btn, tokens_ui
 
 
 @app.cell
-def _(compile_ui, config_path, hf_repo_ui, hf_token_ui, hours_ui, mo, os, preset, run_btn, session_ui,
-      shards_ui, tier_ui, tokens_ui):
-    mo.stop(not run_btn.value, mo.md("*Klik 🚀 untuk memulai atau melanjutkan sesi.*"))
-    from kilat.engine.relay import run_relay_session
+def _(compile_ui, config_path, hf_repo_ui, hf_token_ui, hours_ui, mo, os, preset, run_btn, tokens_ui):
+    mo.stop(not run_btn.value, mo.md("*Klik 🚀 untuk memulai atau melanjutkan training.*"))
+    from kilat.engine.relay import run_relay
 
-    r = run_relay_session(
+    r = run_relay(
         preset, config_path, hf_repo=hf_repo_ui.value.strip(),
-        token=(hf_token_ui.value or os.environ.get("HF_TOKEN", "")).strip(), session=int(session_ui.value),
-        shards_per_session=int(shards_ui.value), target_tokens_b=float(tokens_ui.value), tier_label=tier_ui.value,
-        max_hours=float(hours_ui.value), compile_model=compile_ui.value)
-    _status = "✅ Sesi selesai, checkpoint terakhir tersinkron" if r["returncode"] == 0 else f"⚠️ Training exit code {r['returncode']}"
+        token=(hf_token_ui.value or os.environ.get("HF_TOKEN", "")).strip(),
+        target_tokens_b=float(tokens_ui.value), max_hours=float(hours_ui.value), compile_model=compile_ui.value)
+    _status = {"finished": "🏁 Training selesai", "budget": "✅ Batas jam sesi tercapai, checkpoint tersinkron",
+               "data_exhausted": "⚠️ Data habis sebelum max_steps",
+               "error": f"⚠️ Training exit code {r['returncode']}"}[r["status"]]
     mo.md(
         f"### {_status}\n"
-        f"- Sesi `{r['session']}`, shard `{r['shards'][0]:06d}`–`{r['shards'][1]:06d}`\n"
-        f"- `max_steps={r['max_steps']:,}`, cooldown `{r['decay_steps']:,}`, batch `{r['micro_batch']}x{r['grad_accum']}`, `{r['precision']}`\n"
+        f"- Step `{r['step']:,}` / `{r['max_steps']:,}` (cooldown `{r['decay_steps']:,}`), `{r['precision']}`\n"
+        f"- Blok data `{r['block'] + 1}` / `{r['n_blocks']}` · blok selesai sesi ini: `{len(r['blocks_done'])}`\n"
         f"- Repo: `https://huggingface.co/{r['hf_repo']}` · sync errors: `{len(r['sync_errors'])}`\n"
-        f"- Sesi berikutnya: set **Nomor sesi = {r['session'] + 1}**"
+        f"- Sesi berikutnya: buka notebook ini lagi dan klik 🚀"
     )
     return
 

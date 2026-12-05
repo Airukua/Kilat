@@ -618,35 +618,9 @@ class KilatTrainer:
         acc_steps = 0
         grad_acc = args.gradient_accumulation_steps
 
-        resumed_dl = getattr(self.state, "_resumed_dataloader_state", None)
         cycle_epoch = int(self.state.epoch)
         set_dataloader_epoch(self.train_dataloader, cycle_epoch)
-
-        if (
-            not getattr(args, "reset_dataloader_on_resume", False)
-            and isinstance(resumed_dl, dict)
-            and resumed_dl.get(_KEY_EPOCH_ITER_RNG_STATE) is not None
-        ):
-            # Deterministic exact-batch fast-forward to preserve bitwise RNG + sampler parity
-            post_step_rng = capture_rng_state()
-            self._epoch_iter_rng_state = resumed_dl[_KEY_EPOCH_ITER_RNG_STATE]
-            restore_rng_state(self._epoch_iter_rng_state)
-            data_iter = iter(self.train_dataloader)
-            skip_batches = int(resumed_dl.get("batches_in_current_cycle", 0))
-            for _ in range(skip_batches):
-                try:
-                    next(data_iter)
-                except StopIteration:
-                    break
-            self._batches_in_current_cycle = skip_batches
-            restore_rng_state(post_step_rng)
-            object.__setattr__(self.state, "_resumed_dataloader_state", None)
-        else:
-            if resumed_dl is not None:
-                object.__setattr__(self.state, "_resumed_dataloader_state", None)
-            self._epoch_iter_rng_state = capture_rng_state()
-            self._batches_in_current_cycle = 0
-            data_iter = iter(self.train_dataloader)
+        data_iter, _ = self._open_data_iter()
 
         self.callback_handler.on_epoch_begin(self.state, self.control)
 
@@ -662,6 +636,15 @@ class KilatTrainer:
                 self.callback_handler.on_epoch_begin(self.state, self.control)
                 self._epoch_iter_rng_state = capture_rng_state()
                 self._batches_in_current_cycle = 0
+                if getattr(args, "stop_at_data_end", False):
+                    # Relay: the caller swaps in the next shard block; a partial accumulation (< 1 step) is dropped.
+                    logger.info("Train data exhausted at step %d (epoch %d) — saving and stopping.",
+                                self.state.global_step, cycle_epoch)
+                    if args.save_checkpoints:
+                        self._save(step=self.state.global_step)
+                        prune_checkpoints(args.output_dir, args.save_total_limit)
+                    self._stopped_by_duration = True  # skips the "final" save: training is not finished
+                    break
                 data_iter = iter(self.train_dataloader)
                 batch = next(data_iter)
                 self._batches_in_current_cycle = 1
@@ -730,32 +713,7 @@ class KilatTrainer:
         grad_acc = args.gradient_accumulation_steps
         denom = max(1, steps_in_epoch)
 
-        resumed_dl = getattr(self.state, "_resumed_dataloader_state", None)
-        skip_batches = 0
-        if (
-            not getattr(args, "reset_dataloader_on_resume", False)
-            and isinstance(resumed_dl, dict)
-            and resumed_dl.get(_KEY_EPOCH_ITER_RNG_STATE) is not None
-        ):
-            post_step_rng = capture_rng_state()
-            self._epoch_iter_rng_state = resumed_dl[_KEY_EPOCH_ITER_RNG_STATE]
-            restore_rng_state(self._epoch_iter_rng_state)
-            raw_iter = iter(self.train_dataloader)
-            skip_batches = int(resumed_dl.get("batches_in_current_cycle", 0))
-            for _ in range(skip_batches):
-                try:
-                    next(raw_iter)
-                except StopIteration:
-                    break
-            self._batches_in_current_cycle = skip_batches
-            restore_rng_state(post_step_rng)
-            object.__setattr__(self.state, "_resumed_dataloader_state", None)
-        else:
-            if resumed_dl is not None:
-                object.__setattr__(self.state, "_resumed_dataloader_state", None)
-            self._epoch_iter_rng_state = capture_rng_state()
-            self._batches_in_current_cycle = 0
-            raw_iter = iter(self.train_dataloader)
+        raw_iter, skip_batches = self._open_data_iter()
 
         step_bar = tqdm(
             total=steps_in_epoch,
@@ -1302,6 +1260,7 @@ class KilatTrainer:
         dl_state = {
             _KEY_EPOCH_ITER_RNG_STATE: self._epoch_iter_rng_state,
             "batches_in_current_cycle": self._batches_in_current_cycle,
+            "micro_batch": getattr(self.train_dataloader, "batch_size", None),
         }
         save_checkpoint(
             model=self.model,
@@ -1325,6 +1284,35 @@ class KilatTrainer:
     # ─────────────────────────────────────────────────────────────────────────
     # Helper methods
     # ─────────────────────────────────────────────────────────────────────────
+
+    def _open_data_iter(self) -> tuple[Any, int]:
+        """Fresh train iterator; on exact resume, replay the saved epoch RNG and fast-forward the consumed batches.
+
+        The skip count is rescaled when the micro batch changed (same sampler order, same samples consumed).
+        """
+        resumed_dl = getattr(self.state, "_resumed_dataloader_state", None)
+        object.__setattr__(self.state, "_resumed_dataloader_state", None)
+        if (getattr(self.args, "reset_dataloader_on_resume", False) or not isinstance(resumed_dl, dict)
+                or resumed_dl.get(_KEY_EPOCH_ITER_RNG_STATE) is None):
+            self._epoch_iter_rng_state = capture_rng_state()
+            self._batches_in_current_cycle = 0
+            return iter(self.train_dataloader), 0
+        post_step_rng = capture_rng_state()
+        self._epoch_iter_rng_state = resumed_dl[_KEY_EPOCH_ITER_RNG_STATE]
+        restore_rng_state(self._epoch_iter_rng_state)
+        data_iter = iter(self.train_dataloader)
+        skip = int(resumed_dl.get("batches_in_current_cycle", 0))
+        saved_mb, current_mb = resumed_dl.get("micro_batch"), getattr(self.train_dataloader, "batch_size", None)
+        if saved_mb and current_mb and saved_mb != current_mb:
+            skip = skip * int(saved_mb) // int(current_mb)
+        for _ in range(skip):
+            try:
+                next(data_iter)
+            except StopIteration:
+                break
+        self._batches_in_current_cycle = skip
+        restore_rng_state(post_step_rng)
+        return data_iter, skip
 
     def _autocast(self) -> contextlib.AbstractContextManager:
         """

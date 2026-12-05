@@ -29,6 +29,7 @@ from kilat.assurance.gates.gate1_theory import run_gate1_theory
 from kilat.assurance.runner import run_verification_pipeline
 from kilat.configs.main_config import MainConfig
 from kilat.data.dataloader import build_dataloaders_from_config
+from kilat.engine.memory import apply_auto_micro_batch
 from kilat.data.preprocess import prepare_memmap_dataset
 from kilat.data.sft import SFTDataset
 from kilat.data.tokenizer import AutoTokenizer, ByteLevelDebugTokenizer
@@ -225,16 +226,10 @@ def _cmd_train(args: argparse.Namespace) -> int:
         model = KilatTransformer(cfg.model)
 
         if not args.skip_preflight:
-            g1 = run_gate1_theory(
-                model_config=cfg.model,
-                model=model,
-                weight_decay=float(cfg.training.weight_decay),
-            )
+            g1 = run_gate1_theory(model_config=cfg.model, model=model, weight_decay=float(cfg.training.weight_decay))
             if g1.status != "PASS":
                 if is_main:
-                    sys.stderr.write(
-                        f"[KILAT PREFLIGHT FAILED] {g1.failure_code}: {g1.failure_message}\n"
-                    )
+                    sys.stderr.write(f"[KILAT PREFLIGHT FAILED] {g1.failure_code}: {g1.failure_message}\n")
                 return 1
             if not args.quiet and is_main:
                 print(f"Preflight Gate 1 PASS ({g1.duration_ms / 1000.0:.3f}s)")
@@ -244,6 +239,9 @@ def _cmd_train(args: argparse.Namespace) -> int:
             model = KilatTransformer(cfg.model)
 
         model = model.to(device)
+
+        if not is_distributed_initialized() and apply_auto_micro_batch(cfg, model, device, verbose=is_main):
+            train_loader, eval_loader = build_dataloaders_from_config(cfg)
 
         try:
             tokenizer: Any = cfg.tokenizer.build()

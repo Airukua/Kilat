@@ -16,10 +16,17 @@ Two notebooks stay at this level on purpose: the 500M relay is mid-run and fetch
 repository every session, and the Hugging Face model card links the SFT/DPO notebook by path. They move into
 `pretraining/` and `post_training/` once those links no longer need the old paths.
 
-## Relay sessions (150M and 500M)
+## Relay sessions
+
+**150M** (`pretraining/kilat_moe_150m_relay_marimo.py`): fully automatic.
 
 1. Add `HF_TOKEN` (write access) to molab Secrets.
-2. Session 1: leave **session number = 1** and press the run button. Training stops cleanly before the 12 h cap
-   and pushes `checkpoint-latest` to your private repo.
-3. Next session: open the notebook again, set **session number + 1**, press run. It pulls and verifies the
-   checkpoint, downloads only the next block of shards and continues.
+2. Every session: open the notebook and press run. Nothing else to set.
+   - It pulls `checkpoint-latest` from your private repo, reads the step and data block stored in it, downloads
+     that block of shards and resumes at the exact batch, then moves on to the next block until the time budget.
+   - The micro batch is picked from free VRAM at start-up (same effective batch, so same steps and schedule).
+   - After each upload, superseded checkpoint files are deleted from the repo, so it stays at one checkpoint.
+   - If a session is cut early, the next one resumes from the last saved checkpoint (every 1000 steps).
+
+**500M** (`kilat_moe_500m_relay_marimo.py`): mid-run, keeps its original scheme. Session 1: leave
+**session number = 1** and press run. Next session: set **session number + 1** and press run.
