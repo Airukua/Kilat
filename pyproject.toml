@@ -24,12 +24,18 @@ dependencies = [
     "transformers>=4.40",
     "tqdm>=4.66",
     "pyarrow>=14.0",
-    "triton>=2.0",
+    "triton>=2.0; sys_platform == 'linux'",
     "sentencepiece>=0.2.0",
     "numpy>=1.24",
     "pyyaml>=6.0",
+    "huggingface_hub>=0.23.0",
     "filelock>=4.3.0",  # security floor: the PyTorch CPU index ships an older filelock with known CVEs
 ]
+
+[project.urls]
+Homepage = "https://github.com/Airukua/Kilat"
+Repository = "https://github.com/Airukua/Kilat"
+Issues = "https://github.com/Airukua/Kilat/issues"
 
 [project.optional-dependencies]
 reporting = [
