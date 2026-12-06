@@ -14,7 +14,7 @@ linear-time decay layers with compressed attention, so long context and training
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](LICENSE)
 
 <p align="center">
-  <img src="images/illustration.png" alt="Kilat illustration" width="720" />
+  <img src="https://raw.githubusercontent.com/Airukua/Kilat/main/images/illustration.png" alt="Kilat illustration" width="720" />
 </p>
 
 </div>
@@ -151,14 +151,14 @@ End-to-end training step (forward + backward + fused AdamW), NVIDIA RTX PRO 6000
 | **Kilat MoE** (2/8 + 1 shared) | **151.5M / 66.5M** | **~291k tok/s** | **~23.1%** | **~14.8 GB** |
 
 <p align="center">
-  <img src="images/kilat_vs_hf_blackwell_suite1.png" alt="Kilat vs Hugging Face, Suite 1 on RTX PRO 6000 Blackwell (BF16)" width="820" />
+  <img src="https://raw.githubusercontent.com/Airukua/Kilat/main/images/kilat_vs_hf_blackwell_suite1.png" alt="Kilat vs Hugging Face, Suite 1 on RTX PRO 6000 Blackwell (BF16)" width="820" />
 </p>
 
 At `N=4096, B=8`, Kilat MoE runs at ~275k tok/s in ~15 GB, against HF Mixtral ~127k tok/s in ~45 GB and HF
 Llama-3 ~108k tok/s in ~41 GB.
 
 <p align="center">
-  <img src="images/kilat_vs_hf_blackwell_suite3.jpg" alt="Kilat vs Hugging Face, context scaling on RTX PRO 6000 Blackwell (BF16)" width="820" />
+  <img src="https://raw.githubusercontent.com/Airukua/Kilat/main/images/kilat_vs_hf_blackwell_suite3.jpg" alt="Kilat vs Hugging Face, context scaling on RTX PRO 6000 Blackwell (BF16)" width="820" />
 </p>
 
 Where the savings come from: single-pass chunked linear cross-entropy (no full logits tensor), the Triton
