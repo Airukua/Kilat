@@ -24,13 +24,14 @@ linear-time decay layers with compressed attention, so long context and training
 ## Contents
 
 1. [Kilat in one minute](#-kilat-in-one-minute)
-2. [Try the released model](#-try-the-released-model)
-3. [How the architecture saves memory](#-how-the-architecture-saves-memory)
-4. [Measured results](#-measured-results)
-5. [Train your own](#-train-your-own)
-6. [How Kilat catches silent training bugs](#-how-kilat-catches-silent-training-bugs)
-7. [Project status](#-project-status)
-8. [Repository map](#-repository-map)
+2. [Install](#-install)
+3. [Try the released model](#-try-the-released-model)
+4. [How the architecture saves memory](#-how-the-architecture-saves-memory)
+5. [Measured results](#-measured-results)
+6. [Train your own](#-train-your-own)
+7. [How Kilat catches silent training bugs](#-how-kilat-catches-silent-training-bugs)
+8. [Project status](#-project-status)
+9. [Repository map](#-repository-map)
 
 ---
 
@@ -47,12 +48,32 @@ linear-time decay layers with compressed attention, so long context and training
 
 ---
 
+## 📦 Install
+
+Install the `kilat` package first to use the Python API (`kilat.models`, `kilat.engine`) and CLI (`kilat train`, `kilat profile`, `kilat sft`, `kilat export-hf`, `kilat verify`):
+
+```bash
+pip install git+https://github.com/Airukua/Kilat.git
+```
+
+Or for local development (Python 3.10+, PyTorch 2.0+; CUDA enables the Triton kernels):
+
+```bash
+git clone https://github.com/Airukua/Kilat.git
+cd Kilat
+pip install -e ".[dev]"
+```
+
+---
+
 ## 💻 Try the released model
 
 [**`AiRukua/150M-Kilat-SMALL-10B`**](https://huggingface.co/AiRukua/150M-Kilat-SMALL-10B): 151.5M parameters
 (66.5M active per token), 12 layers, width 384, 8 routed experts (top-2) + 1 shared, trained from scratch on
 10B tokens of [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu), 2,048-token context,
 Apache 2.0.
+
+To run inference directly from Hugging Face without installing `kilat` (model code is bundled in the Hub repo):
 
 ```bash
 pip install torch transformers accelerate huggingface_hub
@@ -168,17 +189,14 @@ chunked decay scan, the compressed MLA cache and fused 3D MoE experts. No gradie
 
 More detail per notebook: [`notebooks/README.md`](notebooks/README.md).
 
-### Local install and CLI
-
-```bash
-git clone https://github.com/Airukua/Kilat.git
-cd Kilat
-pip install -e ".[dev]"   # Python 3.10+, PyTorch 2.0+; CUDA enables the Triton kernels
-```
+### CLI quickstart
 
 ```bash
 # Check the setup on CPU in seconds (synthetic data, tiny model)
 kilat verify --config configs/debug_cpu.yaml --full
+
+# Profile VRAM and auto-pick the fastest micro-batch + selective recompute on your GPU
+kilat profile --config configs/small_moe.yaml --optimize
 
 # Pre-train from a preset; any config field can be overridden with --set
 kilat train --config configs/small_moe.yaml \
