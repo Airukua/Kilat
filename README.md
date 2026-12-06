@@ -5,27 +5,27 @@
 <h1 align="center">Kilat</h1>
 
 <p align="center">
-  <b>A PyTorch framework for training and serving sub-quadratic hybrid language models on a single GPU.</b>
+  <b>A PyTorch framework for training sub-quadratic hybrid LLMs from scratch on a single GPU.</b>
 </p>
 
 <p align="center">
   <a href="https://pypi.org/project/kilat/"><img src="https://img.shields.io/pypi/v/kilat?style=flat-square&color=blue" alt="PyPI" /></a>
-  <a href="https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-Kilat2.0--150M--MoE--Base-FFD21E?style=flat-square" alt="Hugging Face" /></a>
+  <a href="https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base"><img src="https://img.shields.io/badge/HuggingFace-Kilat2.0--150M--MoE--Base-FFD21E?style=flat-square" alt="Hugging Face" /></a>
   <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square" alt="Python 3.10+" /></a>
   <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.0+" /></a>
   <a href="https://github.com/Airukua/Kilat/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License: Apache 2.0" /></a>
 </p>
 
 <p align="center">
-  <a href="#installation">Installation</a> •
-  <a href="#quick-tour">Quick Tour</a> •
-  <a href="#architecture">Architecture</a> •
-  <a href="#benchmarks">Benchmarks</a> •
-  <a href="#cli--training">CLI & Training</a> •
-  <a href="#assurance--security">Assurance & Security</a>
+  <a href="#installation">Installation</a> |
+  <a href="#train-from-scratch">Train From Scratch</a> |
+  <a href="#architecture">Architecture</a> |
+  <a href="#benchmarks">Benchmarks</a> |
+  <a href="#pretrained-model">Pretrained Model</a> |
+  <a href="https://github.com/Airukua/Kilat/tree/main/docs">Docs</a>
 </p>
 
-Kilat combines linear-time **Global Exponential Decay** layers with **Latent Multi-Head Attention (MLA)** and optional **DeepSeekMoE** feed-forward blocks, cutting KV-cache size and peak training VRAM without sacrificing throughput.
+Kilat is built for **training language models from scratch** on constrained hardware. It combines linear-time **Global Exponential Decay** layers with **Latent Multi-Head Attention (MLA)** and optional **DeepSeekMoE** feed-forward blocks, cutting KV-cache size and peak training VRAM without sacrificing throughput.
 
 ## Installation
 
@@ -47,7 +47,49 @@ pip install -e ".[dev]"
 
 Optional extras: `kilat[integrations]` (PEFT, TRL, FastAPI serving), `kilat[benchmark]`, `kilat[reporting]`.
 
-## Quick Tour
+## Train From Scratch
+
+Verify your environment on CPU, profile GPU VRAM, and launch a pre-training run from a YAML preset (any field can be overridden via `--set`):
+
+```bash
+# 1. Verify mathematical & security invariants on CPU (< 5s)
+kilat verify --config configs/debug_cpu.yaml --full
+
+# 2. Profile VRAM and select optimal micro-batch + selective recomputation
+kilat profile --config configs/small_moe.yaml --optimize
+
+# 3. Pre-train a hybrid MoE model from scratch
+kilat train --config configs/small_moe.yaml \
+  --set training.max_steps=10000 \
+  --set training.output_dir=./checkpoints/my_moe_model
+```
+
+Or define and train a model directly in Python using [`KilatConfig`](https://github.com/Airukua/Kilat/blob/main/docs/model_doc/kilat.md) and `KilatTransformer`:
+
+```python
+import torch
+from kilat import KilatConfig, KilatTransformer
+
+config = KilatConfig(
+    vocab_size=32000,
+    n_embd=384,
+    n_layer=12,
+    n_head=6,
+    recall_pattern="macro_synergy",
+    ffn_mode="moe",
+    num_experts=8,
+    active_experts=2,
+    num_shared_experts=1,
+    use_rope=True,
+    rope_head_dim=32,
+)
+model = KilatTransformer(config)
+input_ids = torch.randint(0, config.vocab_size, (2, 128))
+outputs = model(input_ids=input_ids, labels=input_ids)
+outputs.loss.backward()
+```
+
+## Pretrained Model
 
 [**`AiRukua/Kilat2.0-150M-MoE-Base`**](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base) is a 151.5M-parameter (66.5M active per token) hybrid MoE base model trained from scratch on 10B tokens of [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) at 2,048-token context (Apache 2.0).
 
@@ -157,12 +199,14 @@ kilat export-hf \
 
 | Notebook | Purpose | Environment |
 | :--- | :--- | :--- |
-| **150M MoE Relay Pre-training** | Resume 100B-token FineWeb-Edu runs across 12 h sessions via private HF sync | [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/pretraining/kilat_moe_150m_relay_marimo.py) |
-| **500M MoE Relay Pre-training** | 500M MoE on 30B/60B FineWeb-Edu tokens | [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/kilat_moe_500m_relay_marimo.py) |
-| **General Pre-training** | Train dense or hybrid models from scratch with assurance gates | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/pretraining/kilat_general_pretraining_colab.ipynb) |
-| **Supervised Fine-Tuning** | Prompt-masked instruction tuning | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/post_training/kilat_sft_colab.ipynb) |
-| **PEFT LoRA** | LoRA training with `peft` and `merge_and_unload()` | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/post_training/kilat_peft_lora_example.ipynb) |
-| **150M SFT + RPO-DPO** | Post-train the 150M base checkpoint into an instruct model | [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/kilat_150m_sft_dpo_marimo.py) |
+| **General Pre-training** | Train Dense or MoE models from scratch with assurance gates | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/jupyter/pretraining/general_pretraining.ipynb) / [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/marimo/pretraining/general_pretraining.py) |
+| **Dense Pre-training** | Tier 1 single-GPU Dense (SwiGLU) pre-training | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/jupyter/pretraining/dense_pretraining.ipynb) / [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/marimo/pretraining/dense_pretraining.py) |
+| **Supervised Fine-Tuning** | Prompt-masked instruction tuning (`KilatSFTTrainer`) | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/jupyter/post_training/supervised_fine_tuning.ipynb) / [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/marimo/post_training/supervised_fine_tuning.py) |
+| **PEFT LoRA** | LoRA training with `peft` and `merge_and_unload()` | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/jupyter/post_training/peft_lora_fine_tuning.ipynb) / [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/marimo/post_training/peft_lora_fine_tuning.py) |
+| **Sample: 150M MoE Relay** | Resume 100B-token FineWeb-Edu runs across 12 h sessions | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/jupyter/samples/moe_150m_relay.ipynb) / [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/marimo/samples/moe_150m_relay.py) |
+| **Sample: 500M MoE Relay** | 500M MoE on 30B/60B FineWeb-Edu tokens | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/jupyter/samples/moe_500m_relay.ipynb) / [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/marimo/samples/moe_500m_relay.py) |
+| **Sample: 150M SFT + RPO-DPO** | Post-train the 150M base checkpoint into an instruct model | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/jupyter/samples/instruct_150m_sft_dpo.ipynb) / [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/marimo/samples/instruct_150m_sft_dpo.py) |
+| **Sample: 150M Inference** | Run `Kilat2.0-150M-MoE-Base` / `Instruct` via `transformers` | [Colab](https://colab.research.google.com/github/Airukua/Kilat/blob/main/notebooks/jupyter/samples/inference_150m_pretrained.ipynb) / [Marimo](https://github.com/Airukua/Kilat/blob/main/notebooks/marimo/samples/inference_150m_pretrained.py) |
 
 See [`configs/README.md`](https://github.com/Airukua/Kilat/blob/main/configs/README.md) and [`notebooks/README.md`](https://github.com/Airukua/Kilat/blob/main/notebooks/README.md) for preset details.
 
@@ -185,14 +229,14 @@ Checkpoints are written atomically with a SHA-256 manifest and full RNG state, a
 | 150M base model (10B tokens) | Released on Hugging Face |
 | 150M MoE (100B tokens, FineWeb-Edu) | Pre-training in progress (relay) |
 | 500M MoE (60B tokens, FineWeb-Edu) | Pre-training in progress (relay) |
-| 150M instruct ([`Kilat2.0-150M-MoE-Instruct`](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Instruct)) | SFT + RPO-DPO (`notebooks/kilat_150m_sft_dpo_marimo.py`) |
+| 150M instruct ([`Kilat2.0-150M-MoE-Instruct`](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Instruct)) | SFT + RPO-DPO (`notebooks/marimo/samples/instruct_150m_sft_dpo.py`) |
 | Layer layout study (macro vs micro, MLA ratio) | Ongoing in `benchmarking/` |
 | INT8 / INT4 quantization | Not implemented |
 
 ```text
 Kilat/
 ├── src/kilat/
-│   ├── cli.py            # kilat verify | profile | train | sft | generate | export-hf | chaos
+│   ├── cli.py            # kilat prepare-data | verify | profile | train | sft | generate | export-hf | chaos
 │   ├── models/           # KilatTransformer, Global Decay, Latent MLA, DeepSeekMoE, Triton kernels
 │   ├── engine/           # Trainer, SFT trainer, VRAM optimizer, atomic checkpoints, relay
 │   ├── data/             # Datasets, collator, tokenizer, memmap / llm.c .bin loaders
@@ -202,11 +246,11 @@ Kilat/
 │   ├── benchmarking/     # Config-driven benchmark and ablation runners
 │   └── distillation/     # Knowledge distillation losses
 ├── configs/              # Model/training presets, benchmark and certification configs
-├── notebooks/            # Pre-training and post-training notebooks
+├── notebooks/            # Jupyter/Colab and Marimo notebooks (pretraining, post-training, samples)
 ├── benchmarking/         # Molab and Colab benchmark entrypoints
 ├── security/             # Custom Semgrep rules for Kilat security contracts
 ├── tests/                # Unit, invariant, integration, fuzz, and chaos tests
-└── docs/                 # Mathematical specifications and architecture plans
+└── docs/                 # User guides, model reference, and CLI documentation
 ```
 
 ## Contributing & License

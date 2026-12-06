@@ -31,9 +31,9 @@ Please include:
 
 | Version | Status | Security Support |
 | :--- | :---: | :--- |
-| **2.0.x (`main`)** | Active | ✅ Supported with active security audits and patches |
-| Flagship Model (`150M-Kilat-SMALL-10B`) | Active | ✅ Supported (Safetensors + pinned Hugging Face artifacts) |
-| < 2.0.0 | Deprecated | ❌ Unsupported; please upgrade to Kilat v2.0 |
+| **2.0.x (`main`)** | Active | Supported with active security audits and patches |
+| Flagship Model (`150M-Kilat-SMALL-10B`) | Active | Supported (Safetensors + pinned Hugging Face artifacts) |
+| < 2.0.0 | Deprecated | Unsupported; please upgrade to Kilat v2.0 |
 
 ---
 

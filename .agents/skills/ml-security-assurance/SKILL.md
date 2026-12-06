@@ -26,7 +26,8 @@ Activate whenever a change touches any **trust boundary** — anything that read
 | `tokenizer_config.json`, `byte_tokenizer_meta.json`, `config.yaml` in a checkpoint | `custom_builder: "os:system"` → import + call arbitrary function | `assert_trusted_module` allowlist (`kilat.*` + `KILAT_TRUSTED_MODULES`), re-raised by `AutoTokenizer` (no silent fallback) |
 | Hub repo name / branch | Upstream swaps weights under the same tag (poisoning) | `revision=<40-char SHA>`; `enforce_revision_policy`; `KILAT_REQUIRE_PINNED_REVISION=1` |
 | `*.py` next to exported weights | `trust_remote_code=True` executes it | Banned in `src/` (Gate 0 rule SEC-RCE-1); export verification reloads via `KilatTransformer.from_pretrained` |
-| PyPI dependency | Known-vulnerable or typosquatted package | `pip-audit` in CI, Dependabot, actions pinned by SHA |
+| PyPI dependency / distribution | Known-vulnerable, typosquatted, or leaked `.env`/`.pth`/weights in wheel/sdist | `pip-audit`, `pip-licenses` (no GPL/AGPL), Dependabot, SHA-pinned actions, `tools/audit_artifacts.py`, CycloneDX SBOM |
+| OpenAI-compatible serving endpoint | Wildcard CORS credential exposure | Cross-origin requests disabled by default (`[]`); explicit origins via `KILAT_CORS_ORIGINS` (`openai_server.py`) |
 | Training corpus | Data poisoning / train–val contamination | Gate 4 data forensics (n-gram leak, memmap SHA-256 manifest) |
 
 ---
@@ -99,6 +100,6 @@ Implemented in `src/kilat/assurance/gates/gate0_security.py`, runs **first** in 
 ## 6. Verification Protocol
 1. `make check` — ruff (incl. `S` SAST) + mypy: 0 errors.
 2. `make security` — ruff `S` + Gate 0 PASS on the Kilat package.
-3. `make test` — includes `tests/unit/utils/test_security.py`, `tests/unit/assurance/test_gate0_security.py`, and `tests/integration/architecture/test_architecture_layering.py`.
+3. `make test` — includes `tests/unit/utils/test_security.py`, `tests/unit/utils/test_audit_artifacts.py`, `tests/unit/utils/test_modelscan_artifacts.py`, `tests/fuzz/test_security_fuzz.py`, and `tests/unit/assurance/test_gate0_security.py`.
 4. `kilat verify --config configs/debug_cpu.yaml` — `G0_SECURITY_SUPPLY_CHAIN` PASS before G1..G6.
-5. CI `pip-audit` reports no known vulnerabilities (or each is documented with a justification).
+5. CI `.github/workflows/security.yml` & `codeql.yml` — Semgrep (`p/python`, `p/secrets`, `security/semgrep.yaml`), CodeQL, Gitleaks, `pip-licenses`, `pip-audit`, and CycloneDX SBOM generation.
