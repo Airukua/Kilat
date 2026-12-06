@@ -104,3 +104,43 @@ def test_apply_auto_micro_batch_uses_optimize_vram_config(monkeypatch: object) -
             assert cfg.training.gradient_accumulation_steps == 1
             assert any("mlp" in getattr(layer, "recompute_modules", set()) for layer in model.layers)
             assert len(calls) == 1
+
+
+def test_moe_expert_bias_accumulation_matches_full_batch() -> None:
+    import copy
+
+    with Given("two identical bias-free DeepSeekMoE models and a batch of 4 sequences"):
+        cfg = KilatConfig(
+            vocab_size=64,
+            n_embd=32,
+            n_layer=2,
+            n_head=4,
+            max_position_embeddings=16,
+            ffn_mode="moe",
+            num_experts=4,
+            active_experts=2,
+            num_shared_experts=1,
+            router_balance_mode="bias_free",
+            bias_update_speed=1e-2,
+            use_cache=False,
+        )
+        torch.manual_seed(7)
+        m_full = KilatTransformer(cfg).train()
+        m_acc = KilatTransformer(cfg).train()
+        m_acc.load_state_dict(copy.deepcopy(m_full.state_dict()))
+        x = torch.randint(0, 64, (4, 16))
+
+        with When("one runs 4x1 and the other accumulates 1x4 before update_expert_bias"):
+            m_full(input_ids=x, labels=x, return_logits=False)
+            for mod in m_full.modules():
+                if hasattr(mod, "update_expert_bias"):
+                    mod.update_expert_bias()
+            for k in range(4):
+                m_acc(input_ids=x[k : k + 1], labels=x[k : k + 1], return_logits=False)
+            for mod in m_acc.modules():
+                if hasattr(mod, "update_expert_bias"):
+                    mod.update_expert_bias()
+            with Then("expert_bias vectors match identically across every MoE layer"):
+                b_full = [m.expert_bias for m in m_full.modules() if hasattr(m, "expert_bias")]
+                b_acc = [m.expert_bias for m in m_acc.modules() if hasattr(m, "expert_bias")]
+                assert len(b_full) == 2 and all(torch.equal(a, b) for a, b in zip(b_full, b_acc))

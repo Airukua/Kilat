@@ -248,7 +248,7 @@ def optimize_vram_config(
                     vocab=vocab,
                     device=device,
                     amp_dtype=amp_dtype,
-                    steps=1,
+                    steps=2,
                 )
                 res["recompute"] = recomp_mode
                 trials.append(res)
@@ -256,9 +256,12 @@ def optimize_vram_config(
                     fitting.append(res)
             except torch.OutOfMemoryError:
                 trials.append({_KEY_MICRO: mb, _KEY_ACCUM: ga, "recompute": recomp_mode, "status": "OOM"})
+                torch.cuda.synchronize(device)
                 torch.cuda.empty_cache()
         if fitting:
-            best = max(fitting, key=lambda r: float(r["tok_s"]))
+            peak_tps = max(float(r["tok_s"]) for r in fitting)
+            near_best = [r for r in fitting if float(r["tok_s"]) >= 0.97 * peak_tps]
+            best = max(near_best, key=lambda r: int(r[_KEY_MICRO]))
             set_selective_recompute(model, recomp_mode)
             return int(best[_KEY_MICRO]), recomp_mode, trials
 

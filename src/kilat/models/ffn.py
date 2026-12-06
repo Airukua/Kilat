@@ -263,6 +263,7 @@ class DeepSeekMoE(nn.Module):
 
         # Detached async health telemetry read by FlightRecorderCallback only at logging steps
         self._last_router_stats: Optional[Dict[str, torch.Tensor]] = None
+        self._accum_expert_counts: Optional[torch.Tensor] = None
 
     def _naive_reference_forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
         """
@@ -303,27 +304,26 @@ class DeepSeekMoE(nn.Module):
             total_aux = (probs.sum() * 0.0).to(x.dtype)
         else:
             exp_bal = float(N_r) * (expert_fraction * prob_avg).sum()
-            dev_bal = (
-                torch.var(expert_fraction, dim=0, unbiased=False) * float(N_r)
-                if N_r > 1
-                else torch.zeros((), device=x.device, dtype=router_dtype)
-            )
+            dev_bal = torch.var(expert_fraction, dim=0, unbiased=False) * float(N_r) if N_r > 1 else torch.zeros((), device=x.device, dtype=router_dtype)
             total_aux = (self.aux_loss_coef * exp_bal + self.device_balance_coef * dev_bal).to(x.dtype)
 
         return (shared_out.reshape(-1, D) + routed_out).reshape(B, S, D), total_aux
 
     @torch.no_grad()
     def update_expert_bias(self, gamma: Optional[float] = None) -> None:
-        """
-        DeepSeek-V3 auxiliary-loss-free dynamic router bias update:
-            b_i <- b_i + gamma * sign(1 / N_r - f_i)
-        """
-        if self.router_balance_mode != "bias_free" or self._last_router_stats is None:
+        """DeepSeek-V3 auxiliary-loss-free dynamic router bias update across accumulated micro-batches."""
+        if self.router_balance_mode != "bias_free":
+            return
+        if self._accum_expert_counts is not None:
+            tot = self._accum_expert_counts.to(self.expert_bias.dtype)
+            frac = tot / tot.sum().clamp_min(1.0)
+            self._accum_expert_counts = None
+        elif self._last_router_stats is not None:
+            frac = self._last_router_stats["expert_fraction"].to(self.expert_bias.dtype)
+        else:
             return
         step_gamma = self.bias_update_speed if gamma is None else float(gamma)
-        frac = self._last_router_stats["expert_fraction"].to(self.expert_bias.dtype)
-        target = 1.0 / float(self.total_routed_experts)
-        self.expert_bias.add_(step_gamma * torch.sign(target - frac))
+        self.expert_bias.add_(step_gamma * torch.sign(1.0 / float(self.total_routed_experts) - frac))
 
     def _run_grouped_mm_dispatch(
         self,
@@ -561,19 +561,16 @@ class DeepSeekMoE(nn.Module):
                 "entropy_norm": entropy.detach(),
                 "max_load_ratio": max_load_ratio.detach(),
             }
+            if self.training and self.router_balance_mode == "bias_free":
+                c_det = counts.detach()
+                self._accum_expert_counts = c_det if self._accum_expert_counts is None else self._accum_expert_counts + c_det
 
         if self.router_balance_mode == "bias_free":
             total_aux_loss = (router_probs.sum() * 0.0).to(compute_dtype)
         else:
             expert_balance_loss = float(N_r) * (expert_fraction * router_prob_avg).sum()
-            device_balance_loss = (
-                torch.var(expert_fraction, dim=0, unbiased=False) * float(N_r)
-                if N_r > 1
-                else torch.zeros((), device=x.device, dtype=router_dtype)
-            )
-            total_aux_loss = (
-                self.aux_loss_coef * expert_balance_loss + self.device_balance_coef * device_balance_loss
-            ).to(compute_dtype)
+            device_balance_loss = torch.var(expert_fraction, dim=0, unbiased=False) * float(N_r) if N_r > 1 else torch.zeros((), device=x.device, dtype=router_dtype)
+            total_aux_loss = (self.aux_loss_coef * expert_balance_loss + self.device_balance_coef * device_balance_loss).to(compute_dtype)
 
         if self.debug_nan_checks:
             validate_finite_tensor(output, "DeepSeekMoE output")

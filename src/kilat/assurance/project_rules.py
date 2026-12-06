@@ -43,7 +43,7 @@ KNOWN_LONG_FILES: Dict[str, int] = {
     "src/kilat/inference/templates/modeling_kilat_hub.py": 1491,
     "src/kilat/models/attention.py": 592,
     "src/kilat/models/base.py": 1165,
-    "src/kilat/models/ffn.py": 677,
+    "src/kilat/models/ffn.py": 674,
     "src/kilat/models/kernels/chunked_ce.py": 550,
     "src/kilat/models/kernels/flash_decay.py": 1121,
     "src/kilat/models/kernels/flash_mla.py": 799,
