@@ -52,7 +52,7 @@ RELAY_PRESETS: Dict[str, RelayPreset] = {
         out_dir="./checkpoints/moe_150m_100b",
         data_dir="./data_fineweb_edu_100b",
         base_tokens_b=100.0,
-        token_options_b={"100B Token (semua 1001 shard, ~190.735 step @ 32x8)": 100.0},
+        token_options_b={"100B Tokens (all 1001 shards, ~190,735 steps @ 32x8)": 100.0},
         # 40 shards = 4B tokens ~ 3.4 h at 1.61 s/step: ~3 blocks per 10.8 h session, ~8 GB of shards on disk
         shards_per_block=40,
     ),

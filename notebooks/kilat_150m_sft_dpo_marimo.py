@@ -25,16 +25,16 @@ def _():
         """
         # ⚡ Kilat-150M MoE: SOTA Post-Training Pipeline v3 (SmolLM2 + ChatML + NEFTune + RPO-DPO)
 
-        Dirancang ulang dari prinsip dasar (*first-principles*, tanpa *patching*) berdasarkan resep resmi **Hugging Face `alignment-handbook` (SmolLM2-135M)** dan literatur SLM 2024–2025:
+        Redesigned from first principles (no patching) based on the official **Hugging Face `alignment-handbook` (SmolLM2-135M)** recipe and 2024–2025 SLM literature:
 
         1. **Dedicated ChatML Special Tokens + `mean_resizing=True` (Hewitt 2021 / SmolLM2):**
-           - Menambahkan `<|im_start|>` & `<|im_end|>` dan menyetel `tokenizer.eos_token = "<|im_end|>"` (terpisah total dari `<|endoftext|>` pre-training sehingga **tidak pernah memicu sinyal reset dokumen** antar-turn).
-           - Identitas **Kilat** & **Abdul Wahid Rukua** tertanam alami lewat *default ChatML system prompt* (persis cara SmolLM2), tanpa oversampling buatan.
+           - Adds `<|im_start|>` & `<|im_end|>` and sets `tokenizer.eos_token = "<|im_end|>"` (completely separate from pre-training `<|endoftext|>` so it **never triggers a document-reset signal** across turns).
+           - **Kilat** & **Abdul Wahid Rukua** identity is embedded naturally via the default ChatML system prompt (matching SmolLM2), without artificial oversampling.
         2. **Stage 1 — Full-Scale Multi-Turn SFT + NEFTune (Jain et al., ICLR 2024):**
-           - Menggunakan [`HuggingFaceTB/smol-smoltalk`](https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk) (59.7% multi-turn, default `150k` atau **Full `460k`**) + **NEFTune (`alpha=5.0`)** + **`lr=3e-4`**, 2 epoch, warmup 10%, cosine, FP32 master weights + AMP-BF16, **Length-Bucketed `bs=64`**, `fused=True` AdamW.
+           - Uses [`HuggingFaceTB/smol-smoltalk`](https://huggingface.co/datasets/HuggingFaceTB/smol-smoltalk) (59.7% multi-turn, default `150k` or **Full `460k`**) + **NEFTune (`alpha=5.0`)** + **`lr=3e-4`**, 2 epochs, 10% warmup, cosine, FP32 master weights + AMP-BF16, **Length-Bucketed `bs=64`**, `fused=True` AdamW.
         3. **Stage 2 — Regularized RPO-DPO (`DPO + NLL Anchor`, Pang et al. 2024 / Razin et al. ICLR 2025):**
-           - Resep stabil SmolLM2 (**`beta=0.5`**, **`lr=1e-6`**, `ultrafeedback_binarized`) ditambah **NLL anchor (`rpo_alpha=0.2`)** pada jawaban `chosen` untuk **mencegah *likelihood displacement*** pada model kecil 150M.
-        4. **Stage 3 — A/B Sanity Suite (SFT vs RPO-DPO) + Push ke Hugging Face Hub** (lengkap dengan `chat_template`, `<|im_end|>` EOS, dan `modeling_kilat.py`).
+           - Stable SmolLM2 recipe (**`beta=0.5`**, **`lr=1e-6`**, `ultrafeedback_binarized`) plus an **NLL anchor (`rpo_alpha=0.2`)** on `chosen` responses to **prevent likelihood displacement** on a small 150M model.
+        4. **Stage 3 — A/B Sanity Suite (SFT vs RPO-DPO) + Push to Hugging Face Hub** (complete with `chat_template`, `<|im_end|>` EOS, and `modeling_kilat.py`).
         """
     )
     return (mo,)
@@ -252,7 +252,7 @@ def _(mo):
     _lines = [
         f"- **PyTorch**: `{torch.__version__}`",
         f"- **CUDA Available**: `{torch.cuda.is_available()}`",
-        f"- **HF_TOKEN in env/Secrets**: `{'✅ Found' if bool(os.environ.get('HF_TOKEN')) else '⚠️ Optional (dibutuhkan saat Push ke HF)'}`",
+        f"- **HF_TOKEN in env/Secrets**: `{'✅ Found' if bool(os.environ.get('HF_TOKEN')) else '⚠️ Optional (needed when pushing to HF)'}`",
     ]
     if torch.cuda.is_available():
         _props = torch.cuda.get_device_properties(0)
@@ -298,7 +298,7 @@ def _(mo):
 def _(DEFAULT_SFT_BS, mo):
     base_model_ui = mo.ui.text(
         value="AiRukua/kilat-small-150M",
-        label="Base Pre-Trained Model (selalu mulai dari BASE model)",
+        label="Base Pre-Trained Model (always start from the BASE model)",
     )
     sft_samples_ui = mo.ui.number(
         value=150000,
@@ -312,7 +312,7 @@ def _(DEFAULT_SFT_BS, mo):
     neftune_alpha_ui = mo.ui.number(value=5.0, start=0.0, stop=15.0, step=1.0, label="NEFTune Noise Alpha (5.0 standar ICLR 2024; 0=off)")
     sft_bs_ui = mo.ui.number(value=DEFAULT_SFT_BS, start=4, stop=128, step=4, label="SFT Micro Batch Size")
     sft_max_len_ui = mo.ui.number(value=1024, start=512, stop=2048, step=256, label="Max Seq Length")
-    run_sft_btn = mo.ui.run_button(label="🚀 Stage 1: Jalankan SOTA ChatML SFT (v3)")
+    run_sft_btn = mo.ui.run_button(label="🚀 Stage 1: Run SOTA ChatML SFT (v3)")
 
     mo.vstack(
         [
@@ -365,7 +365,7 @@ def _(
 ):
     mo.stop(
         not run_sft_btn.value,
-        mo.md("*Klik **🚀 Stage 1: Jalankan SOTA ChatML SFT (v3)** untuk melatih ChatML + NEFTune dari base model.*"),
+        mo.md("*Click **🚀 Stage 1: Run SOTA ChatML SFT (v3)** to train ChatML + NEFTune from the base model.*"),
     )
 
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -535,7 +535,7 @@ def _(DEFAULT_DPO_BS, mo):
     )
     dpo_lr_ui = mo.ui.number(value=1e-6, start=2e-7, stop=1e-5, step=2e-7, label="DPO Peak LR (SmolLM2 resmi = 1e-6)")
     dpo_bs_ui = mo.ui.number(value=DEFAULT_DPO_BS, start=4, stop=64, step=4, label="DPO Micro Batch Size (pairs)")
-    run_dpo_btn = mo.ui.run_button(label="🎯 Stage 2: Jalankan SOTA RPO-DPO (v3)")
+    run_dpo_btn = mo.ui.run_button(label="🎯 Stage 2: Run SOTA RPO-DPO (v3)")
 
     mo.vstack(
         [
@@ -580,10 +580,10 @@ def _(
 ):
     mo.stop(
         not run_dpo_btn.value,
-        mo.md("*Klik **🎯 Stage 2: Jalankan SOTA RPO-DPO (v3)** setelah Stage 1 SFT selesai.*"),
+        mo.md("*Click **🎯 Stage 2: Run SOTA RPO-DPO (v3)** after Stage 1 SFT finishes.*"),
     )
     if not SFT_OUT_DIR.exists():
-        mo.stop(True, mo.md(f"❌ Folder `{SFT_OUT_DIR}` belum ada. Jalankan Stage 1 SFT terlebih dahulu."))
+        mo.stop(True, mo.md(f"❌ Folder `{SFT_OUT_DIR}` does not exist yet. Run Stage 1 SFT first."))
 
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _amp_dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float32
@@ -769,12 +769,12 @@ def _(
 def _(DPO_OUT_DIR, SFT_OUT_DIR, mo, os):
     eval_target_ui = mo.ui.dropdown(
         options={
-            "Auto (RPO-DPO jika ada, selainnya SFT)": "auto",
-            "SFT v3 saja (checkpoints/kilat_150m_sft_v3)": "sft",
+            "Auto (RPO-DPO if available, otherwise SFT)": "auto",
+            "SFT v3 only (checkpoints/kilat_150m_sft_v3)": "sft",
             "RPO-DPO v3 (checkpoints/kilat_150m_rpo_dpo_v3)": "dpo",
         },
-        value="Auto (RPO-DPO jika ada, selainnya SFT)",
-        label="Pilih Checkpoint untuk Uji & Push (A/B Compare SFT vs RPO-DPO)",
+        value="Auto (RPO-DPO if available, otherwise SFT)",
+        label="Select Checkpoint to Test & Push (A/B Compare SFT vs RPO-DPO)",
     )
     push_repo_ui = mo.ui.text(
         value="AiRukua/kilat-small-150M-instruct",
@@ -785,12 +785,12 @@ def _(DPO_OUT_DIR, SFT_OUT_DIR, mo, os):
         kind="password",
         label="HF Write Token",
     )
-    sanity_suite_btn = mo.ui.run_button(label="🧪 Jalankan Multi-Turn & Coreference Sanity Suite")
-    push_hf_btn = mo.ui.run_button(label="☁️ Push Checkpoint Terpilih ke Hugging Face")
+    sanity_suite_btn = mo.ui.run_button(label="🧪 Run Multi-Turn & Coreference Sanity Suite")
+    push_hf_btn = mo.ui.run_button(label="☁️ Push Selected Checkpoint to Hugging Face")
 
     mo.vstack(
         [
-            mo.md(f"## 4. A/B Evaluasi ChatML & Push (`{SFT_OUT_DIR}` / `{DPO_OUT_DIR}`)"),
+            mo.md(f"## 4. A/B ChatML Evaluation & Push (`{SFT_OUT_DIR}` / `{DPO_OUT_DIR}`)"),
             eval_target_ui,
             sanity_suite_btn,
             mo.hstack([push_repo_ui, hf_token_ui], justify="start"),
@@ -821,7 +821,7 @@ def _(
         _model_dir = DPO_OUT_DIR if DPO_OUT_DIR.exists() else SFT_OUT_DIR
 
     if not _model_dir.exists():
-        mo.stop(True, mo.md(f"❌ Checkpoint `{_model_dir}` belum ada."))
+        mo.stop(True, mo.md(f"❌ Checkpoint `{_model_dir}` does not exist yet."))
 
     _device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     _dtype = torch.bfloat16 if (torch.cuda.is_available() and torch.cuda.is_bf16_supported()) else torch.float32
@@ -894,7 +894,7 @@ def _(
 
     _token = (hf_token_ui.value or os.environ.get("HF_TOKEN", "")).strip()
     if not _model_dir.exists() or not _token:
-        mo.stop(True, mo.md("❌ Pastikan checkpoint terpilih sudah ada dan HF Write Token sudah diisi."))
+        mo.stop(True, mo.md("❌ Make sure the selected checkpoint exists and HF Write Token is filled in."))
 
     _api = HfApi(token=_token)
     _repo = push_repo_ui.value.strip()

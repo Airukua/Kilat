@@ -23,11 +23,11 @@ def _():
         """
         # ⚡ Kilat: 500M MoE 30B Relay Pre-Training (Private HF Sync)
 
-        Notebook estafet (*stateless multi-session*) untuk melatih **Kilat 500M MoE (`~519M` total / `~132M` aktif, Top-2/16 + 1 Shared)** pada **30B token FineWeb-Edu** (`karpathy/fineweb-edu-100B-gpt2-token-shards`) dengan batas sesi 12 jam:
+        Stateless multi-session relay notebook to train **Kilat 500M MoE (`~519M` total / `~132M` active, Top-2/16 + 1 Shared)** on **30B FineWeb-Edu tokens** (`karpathy/fineweb-edu-100B-gpt2-token-shards`) with a 12-hour session cap:
 
-        1. **Pull Checkpoint**: Otomatis mengunduh `checkpoint-latest` dari **Private Hugging Face Repo** Anda dan memverifikasi SHA-256 manifest.
-        2. **Shard-per-Session**: Hanya mengunduh 60 shard `.bin` (`6B` token ≈ `12 GB`) untuk sesi aktif — **0 konversi** dan **0 detik fast-forward**.
-        3. **Background Sync + Graceful Stop**: Setiap `save_steps` (~1.5 jam), thread latar belakang langsung mendorong `checkpoint-latest` ke Private HF Repo tanpa memblokir GPU; di `max_duration_hours` (default `10.8` jam), training berhenti rapi dan memastikan upload terakhir tuntas sebelum batas 12 jam.
+        1. **Pull Checkpoint**: Automatically downloads `checkpoint-latest` from your **Private Hugging Face Repo** and verifies its SHA-256 manifest.
+        2. **Shard-per-Session**: Downloads only 60 `.bin` shards (`6B` tokens ≈ `12 GB`) for the active session — **0 conversion** and **0 seconds fast-forward**.
+        3. **Background Sync + Graceful Stop**: Every `save_steps` (~1.5h), a background thread pushes `checkpoint-latest` to your Private HF Repo without blocking the GPU; at `max_duration_hours` (default `10.8`h), training stops cleanly and ensures the final upload completes before the 12-hour limit.
         """
     )
     return (mo,)
@@ -104,45 +104,45 @@ def _(mo, os):
     hf_token_ui = mo.ui.text(
         value=os.environ.get("HF_TOKEN", ""),
         kind="password",
-        label="HF Write Token (otomatis dari Secrets jika sudah diset)",
+        label="HF Write Token (auto-loaded from Secrets if set)",
     )
     session_num_ui = mo.ui.number(
         value=1,
         start=1,
         stop=16,
         step=1,
-        label="Nomor Sesi Estafet (1=shard 1..60, 2=61..120, ..., 10=541..600)",
+        label="Relay Session Number (1=shards 1..60, 2=61..120, ..., 10=541..600)",
     )
     target_tokens_ui = mo.ui.dropdown(
         options={
-            "60B Token (~122.070 step @ 48x5 — Rekomendasi)": 60,
-            "30B Token (~61.035 step @ 48x5)": 30,
+            "60B Tokens (~122,070 steps @ 48x5 — Recommended)": 60,
+            "30B Tokens (~61,035 steps @ 48x5)": 30,
         },
-        value="60B Token (~122.070 step @ 48x5 — Rekomendasi)",
-        label="Target Total Token",
+        value="60B Tokens (~122,070 steps @ 48x5 — Recommended)",
+        label="Target Total Tokens",
     )
     shards_per_session_ui = mo.ui.number(
         value=60,
         start=10,
         stop=300,
         step=10,
-        label="Jumlah Shard per Sesi (60 = 6B token ≈ 12 GB)",
+        label="Shards per Session (60 = 6B tokens ≈ 12 GB)",
     )
     max_hours_ui = mo.ui.number(
         value=10.8,
         start=0.5,
         stop=11.5,
         step=0.2,
-        label="Batas Waktu Graceful Stop (jam; aman <= 10.8 jam untuk cap 12 jam)",
+        label="Graceful Stop Limit (hours; <= 10.8h safe for 12h cap)",
     )
     batch_tier_ui = mo.ui.dropdown(
         options={
-            "Auto (berdasarkan VRAM GPU — terukur aman)": "auto",
+            "Auto (based on GPU VRAM — safe measured)": "auto",
             "48 x 5 (eff=240, ~72-78 GB / ~78% VRAM — Blackwell 96 GB)": "48x5",
-            "32 x 8 (eff=256, ~51 GB / ~53% VRAM — Aman 80-96 GB)": "32x8",
+            "32 x 8 (eff=256, ~51 GB / ~53% VRAM — Safe 80-96 GB)": "32x8",
             "16 x 16 (eff=256, ~30 GB VRAM — A100 40 GB)": "16x16",
         },
-        value="Auto (berdasarkan VRAM GPU — terukur aman)",
+        value="Auto (based on GPU VRAM — safe measured)",
         label="Micro-Batch x Grad Accum",
     )
     torch_compile_ui = mo.ui.checkbox(
@@ -192,7 +192,7 @@ def _(
 ):
     mo.stop(
         not run_relay_btn.value,
-        mo.md("*Klik **🚀 1-Click: Pull HF Ckpt + Download Shards + Train Relay** untuk memulai atau melanjutkan sesi.*"),
+        mo.md("*Click **🚀 1-Click: Pull HF Ckpt + Download Shards + Train Relay** to start or resume the session.*"),
     )
 
     import shutil
@@ -206,7 +206,7 @@ def _(
     _token = (hf_token_ui.value or os.environ.get("HF_TOKEN", "")).strip()
     _hf_repo = hf_repo_ui.value.strip()
     if not _token or not _hf_repo:
-        mo.stop(True, mo.md("❌ Isi **Private HF Checkpoint Repo** dan **HF Write Token** terlebih dahulu."))
+        mo.stop(True, mo.md("❌ Please fill in **Private HF Checkpoint Repo** and **HF Write Token** first."))
 
     _api = HfApi(token=_token)
     _api.create_repo(repo_id=_hf_repo, repo_type="model", private=True, exist_ok=True)
@@ -376,13 +376,13 @@ def _(
     _sync_thread.join(timeout=10.0)
     _sync_once()
 
-    _status = "✅ Sesi selesai & checkpoint terakhir tersinkronisasi!" if _ret == 0 else f"⚠️ Training exited with code {_ret}"
+    _status = "✅ Session finished & latest checkpoint synced!" if _ret == 0 else f"⚠️ Training exited with code {_ret}"
     mo.md(
         f"""
         ### {_status}
-        - **Sesi**: `{_sess}` (shards `{_start_idx:06d}`–`{_end_idx:06d}`)
+        - **Session**: `{_sess}` (shards `{_start_idx:06d}`–`{_end_idx:06d}`)
         - **Private HF Repo**: `https://huggingface.co/{_hf_repo}` (`checkpoint-latest`)
-        - **Langkah Berikutnya**: Di sesi selanjutnya, cukup naikkan **Nomor Sesi Estafet** ke **`{_sess + 1}`** dan klik tombol lagi!
+        - **Next Step**: For the next session, simply increment **Relay Session Number** to **`{_sess + 1}`** and click the button again!
         """
     )
     return
