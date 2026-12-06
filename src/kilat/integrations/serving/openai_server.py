@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import time
 import uuid
 from typing import Any, AsyncIterator, Iterator, Optional
@@ -89,12 +90,13 @@ def create_app(
     """
     app = FastAPI(title="Kilat OpenAI-Compatible Serving Engine", version="2.0.0")
 
+    cors_origins = [o.strip() for o in os.environ.get("KILAT_CORS_ORIGINS", "").split(",") if o.strip()]
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["*"],
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_origins=cors_origins,
+        allow_credentials=bool(cors_origins and "*" not in cors_origins),
+        allow_methods=["GET", "POST", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type"],
     )
 
     generator = TextGenerator(model, tokenizer)

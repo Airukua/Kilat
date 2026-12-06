@@ -142,7 +142,7 @@ class AutoTokenizer:
         # ================================================================
         tokenizer_config_path = checkpoint_path / _TOKENIZER_CONFIG_NAME
         if tokenizer_config_path.exists():
-            logger.debug("Loading tokenizer config from: %s", tokenizer_config_path)
+            logger.debug("Loading tokenizer config from: %s", tokenizer_config_path)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
             try:
                 # Load the JSON config
                 with open(tokenizer_config_path, "r", encoding="utf-8") as f:
@@ -185,7 +185,7 @@ class AutoTokenizer:
                 # Security rejections must surface, never silently fall back to another tokenizer.
                 raise
             except Exception as e:
-                logger.debug("Failed to load tokenizer_config.json: %s", e)
+                logger.debug("Failed to load tokenizer_config.json: %s", e)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
 
         # ================================================================
         # PRIORITY 2: config.yaml (MainConfig style)
@@ -284,7 +284,7 @@ class AutoTokenizer:
         # PRIORITY 4: Auto-detect from tokenizer files
         # ================================================================
         if cls._has_tokenizer_files(checkpoint_path):
-            logger.debug("Found tokenizer files in %s, auto-detecting...", checkpoint_path)
+            logger.debug("Found tokenizer files in %s, auto-detecting...", checkpoint_path)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
 
             # Check for SentencePiece
             if (checkpoint_path / "spm.model").exists():
@@ -322,7 +322,7 @@ class AutoTokenizer:
         # ================================================================
         custom_builder_env = os.environ.get("KILAT_TOKENIZER_BUILDER")
         if custom_builder_env:
-            logger.debug("Using custom tokenizer builder from env: %s", custom_builder_env)
+            logger.debug("Using custom tokenizer builder from env: %s", custom_builder_env)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
             tokenizer_config = TokenizerConfig(
                 tokenizer_type="custom",
                 custom_builder=custom_builder_env,
@@ -484,7 +484,7 @@ def save_tokenizer(
 
     # Save tokenizer config as JSON (for easy loading)
     tokenizer_config.to_json(save_path / _TOKENIZER_CONFIG_NAME)
-    logger.debug("Saved tokenizer config to %s", save_path / _TOKENIZER_CONFIG_NAME)
+    logger.debug("Saved tokenizer config to %s", save_path / _TOKENIZER_CONFIG_NAME)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
 
     # For custom tokenizers, we only save the config
     if tokenizer_config.tokenizer_type == "custom":
@@ -499,12 +499,12 @@ def save_tokenizer(
     # Save tokenizer files for non-custom types
     if hasattr(tokenizer, "save_pretrained"):
         tokenizer.save_pretrained(save_path)
-        logger.debug("Saved HuggingFace tokenizer to %s", save_path)
+        logger.debug("Saved HuggingFace tokenizer to %s", save_path)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
     elif hasattr(tokenizer, "Save"):
         tokenizer.Save(str(save_path / "spm.model"))
-        logger.debug("Saved SentencePiece tokenizer to %s", save_path)
+        logger.debug("Saved SentencePiece tokenizer to %s", save_path)  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
     else:
-        logger.warning(
+        logger.warning(  # nosemgrep: python.lang.security.audit.logging.logger-credential-leak.python-logger-credential-disclosure
             "Tokenizer %s does not have save_pretrained or Save method. Only config was saved.",
             type(tokenizer).__name__,
         )
