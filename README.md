@@ -5,7 +5,7 @@
 <h1 align="center">Kilat</h1>
 
 <p align="center">
-  <b>A PyTorch framework for training sub-quadratic hybrid LLMs from scratch on a single GPU.</b>
+  <b>A PyTorch framework for training sub-quadratic hybrid LLMs from scratch with maximum VRAM efficiency.</b>
 </p>
 
 <p align="center">
@@ -25,7 +25,7 @@
   <a href="https://github.com/Airukua/Kilat/tree/main/docs">Docs</a>
 </p>
 
-Kilat is built for **training language models from scratch** on constrained hardware. It combines linear-time **Global Exponential Decay** layers with **Latent Multi-Head Attention (MLA)** and optional **DeepSeekMoE** feed-forward blocks, cutting KV-cache size and peak training VRAM without sacrificing throughput.
+Kilat is built for **training language models from scratch with maximum VRAM efficiency**—from single GPUs to multi-GPU DDP clusters. It combines linear-time **Global Exponential Decay** layers with **Latent Multi-Head Attention (MLA)** and optional **DeepSeekMoE** feed-forward blocks, cutting KV-cache size and peak training VRAM without sacrificing throughput.
 
 ## Installation
 

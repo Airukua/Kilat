@@ -1,6 +1,6 @@
 # Kilat Documentation
 
-Welcome to the **Kilat** documentation—a PyTorch framework for training, verifying, and serving sub-quadratic hybrid language models (Global Exponential Decay + Latent MLA + DeepSeekMoE) from scratch on a single GPU or across DDP clusters.
+Welcome to the **Kilat** documentation—a PyTorch framework for training, verifying, and serving sub-quadratic hybrid language models (Global Exponential Decay + Latent MLA + DeepSeekMoE) from scratch with maximum VRAM efficiency, from single GPUs to multi-GPU DDP clusters.
 
 ## Get Started
 
