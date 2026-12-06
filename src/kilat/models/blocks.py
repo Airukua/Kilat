@@ -218,6 +218,7 @@ class Block(nn.Module):
         self.resid_drop = nn.Dropout(resid_drop) if resid_drop > 0 else nn.Identity()
         self.use_rope = use_rope
         self.gradient_checkpointing: Any = False
+        self.recompute_modules: set[str] = set()
 
     def forward(
         self,
@@ -281,19 +282,25 @@ class Block(nn.Module):
         # The attention module returns either:
         # - use_cache=False: just the output tensor
         # - use_cache=True: (output, cache_tuple)
-        if rope_cos_sin is not None and self.use_rope:
-            attn_out = self.attn(
-                self.rms1(x),
+        def _run_attn(hidden: torch.Tensor) -> Any:
+            normed = self.rms1(hidden)
+            if rope_cos_sin is not None and self.use_rope:
+                return self.attn(
+                    normed,
+                    past_key_values=past_key_values,
+                    use_cache=use_cache,
+                    rope_cos_sin=rope_cos_sin,
+                )
+            return self.attn(
+                normed,
                 past_key_values=past_key_values,
                 use_cache=use_cache,
-                rope_cos_sin=rope_cos_sin,
             )
+
+        if self.training and torch.is_grad_enabled() and not use_cache and "attn" in self.recompute_modules:
+            attn_out = torch.utils.checkpoint.checkpoint(_run_attn, x, use_reentrant=False)
         else:
-            attn_out = self.attn(
-                self.rms1(x),
-                past_key_values=past_key_values,
-                use_cache=use_cache,
-            )
+            attn_out = _run_attn(x)
         
         # Unpack attention output based on whether caching is enabled.
         # This conditional maintains backward compatibility: existing training
@@ -323,7 +330,12 @@ class Block(nn.Module):
         # 2. Run feed-forward network (dense or MoE)
         # 3. Apply residual dropout (only during training)
         # 4. Add to residual stream
-        ffn_out, aux_loss = self.mlp(self.rms2(x))
+        if self.training and torch.is_grad_enabled() and "mlp" in self.recompute_modules:
+            ffn_out, aux_loss = torch.utils.checkpoint.checkpoint(
+                lambda hidden: self.mlp(self.rms2(hidden)), x, use_reentrant=False
+            )
+        else:
+            ffn_out, aux_loss = self.mlp(self.rms2(x))
         x = x + self.resid_drop(ffn_out)
 
         # Return output, auxiliary loss, and optionally the updated cache.

@@ -474,6 +474,70 @@ def _cmd_sft(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_profile(args: argparse.Namespace) -> int:
+    """Run Level 1-3 VRAM breakdown, steady-state profiling, and optional throughput optimization."""
+    import torch
+    from kilat.configs.main_config import MainConfig
+    from kilat.engine.memory import estimate_vram_breakdown, optimize_vram_config, profile_steady_state
+    from kilat.engine.optimizer import resolve_amp_dtype
+    from kilat.models.transformer import KilatTransformer
+
+    cfg = MainConfig.from_yaml(args.config)
+    if args.set:
+        cfg.apply_overrides(args.set)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = KilatTransformer(cfg.model).to(device)
+    micro = int(cfg.dataloader.train_batch_size)
+    accum = int(cfg.training.gradient_accumulation_steps)
+    seq_len = int(cfg.dataloader.max_seq_length)
+    precision = str(cfg.training.precision)
+
+    level1 = estimate_vram_breakdown(model, micro_batch=micro, seq_len=seq_len, precision=precision)
+    out: dict[str, Any] = {"level1_analytical_mb": level1}
+
+    if device.type == "cuda":
+        amp_dtype = resolve_amp_dtype(precision)
+        out["level2_steady_state"] = profile_steady_state(
+            model,
+            micro_batch=micro,
+            grad_accum=accum,
+            seq_len=seq_len,
+            vocab=int(cfg.model.vocab_size),
+            device=device,
+            amp_dtype=amp_dtype,
+            steps=2,
+            snapshot_path=args.snapshot_out,
+        )
+        if args.optimize:
+            best_mb, recomp, trials = optimize_vram_config(
+                model,
+                effective_batch=micro * accum,
+                configured=micro,
+                seq_len=seq_len,
+                vocab=int(cfg.model.vocab_size),
+                device=device,
+                amp_dtype=amp_dtype,
+            )
+            out["level3_recommended"] = {
+                "micro_batch": best_mb,
+                "grad_accum": (micro * accum) // best_mb,
+                "recompute": recomp,
+                "trials": trials,
+            }
+
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"Level 1 Analytical: {level1}")
+        if "level2_steady_state" in out:
+            print(f"Level 2 Steady-State: {out['level2_steady_state']}")
+        if "level3_recommended" in out:
+            rec = out["level3_recommended"]
+            print(f"Level 3 Recommended: {rec['micro_batch']}x{rec['grad_accum']} (recompute={rec['recompute']})")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level ``kilat`` argument parser and subcommands."""
     parser = argparse.ArgumentParser(
@@ -768,6 +832,18 @@ def build_parser() -> argparse.ArgumentParser:
     p_sft.add_argument("-q", "--quiet", action=ACTION_STORE_TRUE, help="Suppress banner and logs")
     p_sft.add_argument("--json", action=ACTION_STORE_TRUE, help="Emit JSON output")
     p_sft.set_defaults(handler=_cmd_sft)
+
+    # 8. kilat profile
+    p_prof = subparsers.add_parser(
+        "profile",
+        help="Run 3-level VRAM breakdown, steady-state profiler, and throughput optimizer",
+    )
+    p_prof.add_argument("-c", "--config", type=str, required=True, help="Path to YAML config file")
+    p_prof.add_argument("--set", action="append", default=[], help="Config override key=value")
+    p_prof.add_argument("--optimize", action=ACTION_STORE_TRUE, help="Search best (micro_batch, grad_accum) for tok/s")
+    p_prof.add_argument("--snapshot-out", type=str, default=None, help="Dump PyTorch CUDA memory snapshot (.pickle)")
+    p_prof.add_argument("--json", action=ACTION_STORE_TRUE, help="Emit JSON output")
+    p_prof.set_defaults(handler=_cmd_profile)
 
     return parser
 

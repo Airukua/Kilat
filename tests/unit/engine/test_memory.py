@@ -3,8 +3,16 @@ from __future__ import annotations
 
 import torch
 
-from kilat.engine.memory import choose_micro_batch, micro_batch_candidates
-from tests.shared.bdd import And, Scenario, Then
+from kilat.configs.model_config import KilatConfig
+from kilat.engine.memory import (
+    all_micro_batch_divisors,
+    choose_micro_batch,
+    estimate_vram_breakdown,
+    micro_batch_candidates,
+    set_selective_recompute,
+)
+from kilat.models.transformer import KilatTransformer
+from tests.shared.bdd import And, Given, Scenario, Then, When
 
 
 def test_candidates_keep_the_effective_batch_and_cap_growth() -> None:
@@ -26,3 +34,43 @@ def test_choose_skips_oom_and_over_budget_sizes() -> None:
             assert choose_micro_batch([128, 64, 32, 16], peak, budget_bytes=400) == 32
         with And("when nothing fits the smallest candidate is returned"):
             assert choose_micro_batch([128, 64], peak, budget_bytes=1) == 64
+
+
+def test_all_divisors_and_selective_recompute() -> None:
+    with Given("effective batch 240 and configured micro batch 48"):
+        divs = all_micro_batch_divisors(240, 48)
+        with Then("all divisors up to 4x48 (including 80 and 60) are included"):
+            assert 80 in divs and 60 in divs and 48 in divs
+            assert all(240 % d == 0 for d in divs)
+
+    with Given("a small Kilat MoE model"):
+        cfg = KilatConfig(
+            vocab_size=64,
+            n_embd=32,
+            n_layer=2,
+            n_head=4,
+            max_position_embeddings=32,
+            ffn_mode="moe",
+            num_experts=4,
+            active_experts=2,
+            num_shared_experts=1,
+            use_cache=False,
+        )
+        model = KilatTransformer(cfg)
+        est = estimate_vram_breakdown(model, micro_batch=2, seq_len=16, precision="bf16")
+        with Then("Level-1 analytical breakdown includes static and dynamic components"):
+            assert est["static_mb"] > 0 and est["est_activations_mb"] > 0
+
+        with When("selective recomputation is set to mlp and attn"):
+            for mode in ("mlp", "attn", "none"):
+                set_selective_recompute(model, mode)
+                x = torch.randint(0, 64, (2, 16))
+                model.zero_grad(set_to_none=True)
+                loss = model(input_ids=x, labels=x, return_logits=False).loss
+                loss.backward()
+                with Then(f"backward succeeds with finite gradients in {mode} mode"):
+                    assert all(
+                        p.grad is not None and torch.isfinite(p.grad).all()
+                        for p in model.parameters()
+                        if p.requires_grad
+                    )
