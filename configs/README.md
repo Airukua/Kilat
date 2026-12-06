@@ -15,7 +15,7 @@ Every experiment in Kilat is driven by a single validated `MainConfig` YAML file
 
 | Config | Model | Tokens | Launched from |
 | :--- | :--- | :--- | :--- |
-| [`pretrain_moe_150m.yaml`](./pretrain_moe_150m.yaml) | 150M DeepSeekMoE (66.5M active), macro_synergy | 10B (FineWeb-Edu `.npy` memmap) | `kilat train` (the released 150M-Kilat-SMALL-10B) |
+| [`pretrain_moe_150m.yaml`](./pretrain_moe_150m.yaml) | 150M DeepSeekMoE (66.5M active), macro_synergy | 10B (FineWeb-Edu `.npy` memmap) | `kilat train` (the released `Kilat2.0-150M-MoE-Base`) |
 | [`pretrain_moe_150m_100b.yaml`](./pretrain_moe_150m_100b.yaml) | same 150M model | 100B (karpathy FineWeb-Edu `.bin` shards) | [`notebooks/pretraining/kilat_moe_150m_relay_marimo.py`](../notebooks/pretraining/kilat_moe_150m_relay_marimo.py) |
 | [`pretrain_moe_500m.yaml`](./pretrain_moe_500m.yaml) | 500M DeepSeekMoE (~131M active) | 30B / 60B (same shards) | [`notebooks/kilat_moe_500m_relay_marimo.py`](../notebooks/kilat_moe_500m_relay_marimo.py) (fetches this file by path: do not move it while the run is active) |
 

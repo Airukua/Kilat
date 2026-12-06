@@ -7,7 +7,7 @@
 Kilat combines linear-time **Global Exponential Decay** layers with **Latent Multi-Head Attention (MLA)** and optional **DeepSeekMoE** feed-forward blocks, cutting KV-cache size and peak training VRAM without sacrificing throughput.
 
 [![PyPI](https://img.shields.io/pypi/v/kilat?style=flat-square&color=blue)](https://pypi.org/project/kilat/)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-150M--Kilat--SMALL--10B-FFD21E?style=flat-square)](https://huggingface.co/AiRukua/150M-Kilat-SMALL-10B)
+[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-Kilat2.0--150M--MoE--Base-FFD21E?style=flat-square)](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square)](https://www.python.org/downloads/)
 [![PyTorch 2.0+](https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)](https://pytorch.org/)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](https://github.com/Airukua/Kilat/blob/main/LICENSE)
@@ -44,7 +44,7 @@ Optional extras: `kilat[integrations]` (PEFT, TRL, FastAPI serving), `kilat[benc
 
 ## Pre-trained Model
 
-[**`AiRukua/150M-Kilat-SMALL-10B`**](https://huggingface.co/AiRukua/150M-Kilat-SMALL-10B) is a 151.5M-parameter (66.5M active per token) hybrid MoE base model trained from scratch on 10B tokens of [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) at 2,048-token context (Apache 2.0).
+[**`AiRukua/Kilat2.0-150M-MoE-Base`**](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base) is a 151.5M-parameter (66.5M active per token) hybrid MoE base model trained from scratch on 10B tokens of [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) at 2,048-token context (Apache 2.0).
 
 It can be loaded directly with `transformers` without installing `kilat`:
 
@@ -52,7 +52,7 @@ It can be loaded directly with `transformers` without installing `kilat`:
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-model_id = "AiRukua/150M-Kilat-SMALL-10B"
+model_id = "AiRukua/Kilat2.0-150M-MoE-Base"
 tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
 model = AutoModelForCausalLM.from_pretrained(
     model_id,
@@ -190,7 +190,7 @@ Checkpoints are written atomically with a SHA-256 manifest and full RNG state; s
 | 150M base model (10B tokens) | Released on Hugging Face |
 | 150M MoE (100B tokens, FineWeb-Edu) | Pre-training in progress (relay) |
 | 500M MoE (60B tokens, FineWeb-Edu) | Pre-training in progress (relay) |
-| 150M instruct (SFT + RPO-DPO) | Recipe in `notebooks/kilat_150m_sft_dpo_marimo.py` |
+| 150M instruct ([`Kilat2.0-150M-MoE-Instruct`](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Instruct)) | SFT + RPO-DPO (`notebooks/kilat_150m_sft_dpo_marimo.py`) |
 | Layer layout study (macro vs micro, MLA ratio) | Ongoing in `benchmarking/` |
 | INT8 / INT4 quantization | Not implemented |
 

@@ -297,7 +297,7 @@ def _(mo):
 @app.cell
 def _(DEFAULT_SFT_BS, mo):
     base_model_ui = mo.ui.text(
-        value="AiRukua/kilat-small-150M",
+        value="AiRukua/Kilat2.0-150M-MoE-Base",
         label="Base Pre-Trained Model (always start from the BASE model)",
     )
     sft_samples_ui = mo.ui.number(
@@ -777,7 +777,7 @@ def _(DPO_OUT_DIR, SFT_OUT_DIR, mo, os):
         label="Select Checkpoint to Test & Push (A/B Compare SFT vs RPO-DPO)",
     )
     push_repo_ui = mo.ui.text(
-        value="AiRukua/kilat-small-150M-instruct",
+        value="AiRukua/Kilat2.0-150M-MoE-Instruct",
         label="Target Hugging Face Repo",
     )
     hf_token_ui = mo.ui.text(

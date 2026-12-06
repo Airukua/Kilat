@@ -98,7 +98,7 @@ pip install --upgrade transformers torch accelerate
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-model_id = "AiRukua/150M-Kilat-SMALL-10B"
+model_id = "AiRukua/Kilat2.0-150M-MoE-Base"
 
 print(f"📥 Loading model from {model_id}...")
 tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
@@ -257,6 +257,6 @@ If you use Kilat or this model in your research or applications, please cite:
   year = {2026},
   publisher = {Hugging Face},
   journal = {Hugging Face Hub repository},
-  howpublished = {\url{https://huggingface.co/AiRukua/150M-Kilat-SMALL-10B}}
+  howpublished = {\url{https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base}}
 }
 ```

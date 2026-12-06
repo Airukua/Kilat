@@ -2,7 +2,7 @@
 license: apache-2.0
 language:
   - en
-base_model: AiRukua/kilat-small-150M
+base_model: AiRukua/Kilat2.0-150M-MoE-Base
 tags:
   - kilat
   - instruct
@@ -46,7 +46,7 @@ widget:
 *Created by Abdul Wahid Rukua (`@Airukua`) — Post-trained with ChatML SFT (NEFTune) + Regularized RPO-DPO*
 
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache%202.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
-[![Base Model: Kilat-150M](https://img.shields.io/badge/Base%20Model-AiRukua%2Fkilat--small--150M-blue.svg)](https://huggingface.co/AiRukua/kilat-small-150M)
+[![Base Model: Kilat-150M](https://img.shields.io/badge/Base%20Model-AiRukua%2FKilat2.0--150M--MoE--Base-blue.svg)](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base)
 [![Parameters: 151.5M Total / 66.5M Active](https://img.shields.io/badge/Parameters-151.5M%20Total%20%7C%2066.5M%20Active-purple.svg)](#architecture--efficiency)
 [![Post-Training: ChatML SFT + RPO-DPO](https://img.shields.io/badge/Alignment-ChatML%20SFT%20%2B%20RPO--DPO-green.svg)](#post-training-pipeline)
 
@@ -56,7 +56,7 @@ widget:
 
 ## 📌 Overview
 
-**Kilat Small 150M Instruct (v3)** (`AiRukua/kilat-small-150M-instruct`) is the ChatML instruction-tuned and preference-aligned release of [`AiRukua/kilat-small-150M`](https://huggingface.co/AiRukua/kilat-small-150M) (pre-trained from scratch on 10B tokens of FineWeb-Edu).
+**Kilat Small 150M Instruct (v3)** (`AiRukua/Kilat2.0-150M-MoE-Instruct`) is the ChatML instruction-tuned and preference-aligned release of [`AiRukua/Kilat2.0-150M-MoE-Base`](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base) (pre-trained from scratch on 10B tokens of FineWeb-Edu).
 
 Built on the **Kilat v2.0 Macro-Synergy** architecture (**50% $O(1)$ Global Exponential Decay** + **50% Latent MLA** + **DeepSeekMoE Top-2/8 + 1 Shared**), this model weighs only **~303 MB in BF16**, activates **66.5M parameters per token**, and uses **12.0× smaller KV-cache** than standard MHA (`3.01 MB` at `N=2048`, `B=1` BF16).
 
@@ -81,7 +81,7 @@ pip install --upgrade transformers torch accelerate
 import torch
 from transformers import AutoModelForCausalLM, AutoTokenizer, TextStreamer
 
-model_id = "AiRukua/kilat-small-150M-instruct"
+model_id = "AiRukua/Kilat2.0-150M-MoE-Instruct"
 device = "cuda" if torch.cuda.is_available() else "cpu"
 dtype = torch.bfloat16 if (device == "cuda" and torch.cuda.is_bf16_supported()) else torch.float32
 
@@ -236,6 +236,6 @@ Created by **Abdul Wahid Rukua** (`@Airukua`) and released under the **Apache 2.
   title  = {Kilat Small 150M Instruct: Sub-Quadratic Hybrid Global Decay + Latent MLA + DeepSeekMoE},
   author = {Abdul Wahid Rukua},
   year   = {2026},
-  url    = {https://huggingface.co/AiRukua/kilat-small-150M-instruct}
+  url    = {https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Instruct}
 }
 ```
