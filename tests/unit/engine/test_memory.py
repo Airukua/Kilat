@@ -6,6 +6,7 @@ import torch
 from kilat.configs.model_config import KilatConfig
 from kilat.engine.memory import (
     all_micro_batch_divisors,
+    apply_auto_micro_batch,
     choose_micro_batch,
     estimate_vram_breakdown,
     micro_batch_candidates,
@@ -74,3 +75,32 @@ def test_all_divisors_and_selective_recompute() -> None:
                         for p in model.parameters()
                         if p.requires_grad
                     )
+
+
+def test_apply_auto_micro_batch_uses_optimize_vram_config(monkeypatch: object) -> None:
+    import kilat.engine.memory as mem
+    from kilat.configs.main_config import MainConfig
+
+    with Given("a small config with auto_micro_batch=True"):
+        cfg = MainConfig.from_yaml("configs/debug_cpu.yaml")
+        cfg.apply_overrides([
+            "training.auto_micro_batch=true",
+            "dataloader.train_batch_size=1",
+            "training.gradient_accumulation_steps=4",
+        ])
+        model = KilatTransformer(cfg.model)
+        calls: list[str] = []
+
+        def fake_opt(m: torch.nn.Module, **kw: object) -> tuple[int, str, list[dict[str, object]]]:
+            calls.append(str(kw["amp_dtype"]))
+            set_selective_recompute(m, "mlp")
+            return 4, "mlp", []
+
+        monkeypatch.setattr(mem, "optimize_vram_config", fake_opt)  # type: ignore[attr-defined]
+        changed = apply_auto_micro_batch(cfg, model, torch.device("cuda"), verbose=False)
+        with Then("config is rewritten to 4x1 and selective recompute is applied"):
+            assert changed is True
+            assert cfg.dataloader.train_batch_size == 4
+            assert cfg.training.gradient_accumulation_steps == 1
+            assert any("mlp" in getattr(layer, "recompute_modules", set()) for layer in model.layers)
+            assert len(calls) == 1

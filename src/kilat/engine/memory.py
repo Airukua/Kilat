@@ -130,7 +130,7 @@ def profile_steady_state(
     """Level 2: Empirical steady-state profiler including ``AdamW.step()`` and ``peak_reserved``."""
     was_training = model.training
     model.train()
-    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=3e-4, weight_decay=0.05)
+    opt = torch.optim.AdamW([p for p in model.parameters() if p.requires_grad], lr=0.0, weight_decay=0.05)
     scaler = torch.amp.GradScaler("cuda", enabled=(device.type == "cuda" and amp_dtype == torch.float16))
     recording = False
     try:
@@ -295,7 +295,7 @@ def apply_auto_micro_batch(cfg: Any, model: nn.Module, device: torch.device, ver
     from kilat.engine.optimizer import resolve_amp_dtype
 
     micro, accum = int(cfg.dataloader.train_batch_size), int(cfg.training.gradient_accumulation_steps)
-    new = auto_micro_batch(
+    new, recomp, _ = optimize_vram_config(
         model,
         effective_batch=micro * accum,
         configured=micro,
@@ -305,7 +305,7 @@ def apply_auto_micro_batch(cfg: Any, model: nn.Module, device: torch.device, ver
         amp_dtype=resolve_amp_dtype(cfg.training.precision),
     )
     if verbose:
-        print(f"Auto micro batch: {new} x {micro * accum // new} (was {micro} x {accum})")
+        print(f"Auto micro batch: {new} x {micro * accum // new} (was {micro} x {accum}), recompute={recomp}")
     if new == micro:
         return False
     cfg.apply_overrides(
