@@ -19,7 +19,7 @@ MAX_FILE_LINES = 400
 KNOWN_LONG_FILES: Dict[str, int] = {
     "src/kilat/assurance/chaos/hf_scenarios.py": 438,
     "src/kilat/assurance/chaos/scenarios.py": 443,
-    "src/kilat/cli.py": 787,
+    "src/kilat/cli.py": 782,
     "src/kilat/configs/main_config.py": 855,
     "src/kilat/configs/model_config.py": 579,
     "src/kilat/configs/tokenizer_config.py": 726,

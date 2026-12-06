@@ -87,7 +87,9 @@ When given any engineering task, the agent must execute these steps sequentially
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
-Never declare a task finished without showing verifiable test output from `make test` or dedicated verification scripts.
+Never declare a task finished—and never run `git commit` or `git push`—without running and passing both:
+1. Full `make check` (`ruff check src tests benchmarking`, `mypy src`, and `tools/sonar_auditor.py src tests benchmarking`, including `KLT-LOC` and `KLT-HARDCODE` checks), and
+2. Full `make test` (`pytest tests`, 0 failures and 0 warnings)—running only a single filtered test file is not sufficient to push.
 
 ---
 

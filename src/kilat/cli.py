@@ -29,7 +29,7 @@ from kilat.assurance.gates.gate1_theory import run_gate1_theory
 from kilat.assurance.runner import run_verification_pipeline
 from kilat.configs.main_config import MainConfig
 from kilat.data.dataloader import build_dataloaders_from_config
-from kilat.engine.memory import apply_auto_micro_batch
+from kilat.engine.memory import apply_auto_micro_batch, run_profile_cli
 from kilat.data.preprocess import prepare_memmap_dataset
 from kilat.data.sft import SFTDataset
 from kilat.data.tokenizer import AutoTokenizer, ByteLevelDebugTokenizer
@@ -474,70 +474,6 @@ def _cmd_sft(args: argparse.Namespace) -> int:
     return 0
 
 
-def _cmd_profile(args: argparse.Namespace) -> int:
-    """Run Level 1-3 VRAM breakdown, steady-state profiling, and optional throughput optimization."""
-    import torch
-    from kilat.configs.main_config import MainConfig
-    from kilat.engine.memory import estimate_vram_breakdown, optimize_vram_config, profile_steady_state
-    from kilat.engine.optimizer import resolve_amp_dtype
-    from kilat.models.transformer import KilatTransformer
-
-    cfg = MainConfig.from_yaml(args.config)
-    if args.set:
-        cfg.apply_overrides(args.set)
-
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model = KilatTransformer(cfg.model).to(device)
-    micro = int(cfg.dataloader.train_batch_size)
-    accum = int(cfg.training.gradient_accumulation_steps)
-    seq_len = int(cfg.dataloader.max_seq_length)
-    precision = str(cfg.training.precision)
-
-    level1 = estimate_vram_breakdown(model, micro_batch=micro, seq_len=seq_len, precision=precision)
-    out: dict[str, Any] = {"level1_analytical_mb": level1}
-
-    if device.type == "cuda":
-        amp_dtype = resolve_amp_dtype(precision)
-        out["level2_steady_state"] = profile_steady_state(
-            model,
-            micro_batch=micro,
-            grad_accum=accum,
-            seq_len=seq_len,
-            vocab=int(cfg.model.vocab_size),
-            device=device,
-            amp_dtype=amp_dtype,
-            steps=2,
-            snapshot_path=args.snapshot_out,
-        )
-        if args.optimize:
-            best_mb, recomp, trials = optimize_vram_config(
-                model,
-                effective_batch=micro * accum,
-                configured=micro,
-                seq_len=seq_len,
-                vocab=int(cfg.model.vocab_size),
-                device=device,
-                amp_dtype=amp_dtype,
-            )
-            out["level3_recommended"] = {
-                "micro_batch": best_mb,
-                "grad_accum": (micro * accum) // best_mb,
-                "recompute": recomp,
-                "trials": trials,
-            }
-
-    if args.json:
-        print(json.dumps(out, indent=2))
-    else:
-        print(f"Level 1 Analytical: {level1}")
-        if "level2_steady_state" in out:
-            print(f"Level 2 Steady-State: {out['level2_steady_state']}")
-        if "level3_recommended" in out:
-            rec = out["level3_recommended"]
-            print(f"Level 3 Recommended: {rec['micro_batch']}x{rec['grad_accum']} (recompute={rec['recompute']})")
-    return 0
-
-
 def build_parser() -> argparse.ArgumentParser:
     """Construct the top-level ``kilat`` argument parser and subcommands."""
     parser = argparse.ArgumentParser(
@@ -797,36 +733,22 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.set_defaults(handler=_cmd_export_hf)
 
     # 7. kilat sft
-    p_sft = subparsers.add_parser(
-        "sft",
-        help="Run Supervised Fine-Tuning (SFT / Instruction Tuning) on a Kilat model",
-    )
+    p_sft = subparsers.add_parser("sft", help="Run Supervised Fine-Tuning (SFT / Instruction Tuning) on a Kilat model")
     p_sft.add_argument("-m", "--model", type=str, required=True, help="Base model checkpoint directory")
     p_sft.add_argument("-d", "--data", type=str, required=True, help="Instruction dataset file (.jsonl / .json)")
-    p_sft.add_argument(
-        "-o", "--output-dir", type=str, default="./checkpoints_sft", help="Output directory for checkpoints"
-    )
+    p_sft.add_argument("-o", "--output-dir", type=str, default="./checkpoints_sft", help="Output directory for checkpoints")
     p_sft.add_argument("--lr", type=float, default=3e-5, help="Learning rate (default: 3e-5)")
     p_sft.add_argument("--epochs", type=int, default=3, help="Number of training epochs (default: 3)")
     p_sft.add_argument("--max-steps", type=int, default=0, help="Max steps (0 = epoch mode)")
     p_sft.add_argument("--batch-size", type=int, default=4, help="Per-device batch size (default: 4)")
-    p_sft.add_argument(
-        "--gradient-accumulation-steps",
-        type=int,
-        default=4,
-        help="Gradient accumulation steps (default: 4)",
-    )
+    p_sft.add_argument("--gradient-accumulation-steps", type=int, default=4, help="Gradient accumulation steps (default: 4)")
     p_sft.add_argument("--max-seq-length", type=int, default=512, help="Max sequence length (default: 512)")
     p_sft.add_argument("--warmup-steps", type=int, default=20, help="Warmup steps (default: 20)")
     p_sft.add_argument("--weight-decay", type=float, default=0.01, help="Weight decay (default: 0.01)")
-    p_sft.add_argument(
-        "--precision", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"]
-    )
+    p_sft.add_argument("--precision", type=str, default="auto", choices=["auto", "bf16", "fp16", "fp32"])
     p_sft.add_argument("--logging-steps", type=int, default=10, help="Logging steps (default: 10)")
     p_sft.add_argument("--save-steps", type=int, default=100, help="Save steps (default: 100)")
-    p_sft.add_argument(
-        "--save-total-limit", type=int, default=2, help="Max checkpoints to keep (default: 2)"
-    )
+    p_sft.add_argument("--save-total-limit", type=int, default=2, help="Max checkpoints to keep (default: 2)")
     p_sft.add_argument("--seed", type=int, default=42, help="RNG seed")
     p_sft.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda"])
     p_sft.add_argument("-q", "--quiet", action=ACTION_STORE_TRUE, help="Suppress banner and logs")
@@ -834,16 +756,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_sft.set_defaults(handler=_cmd_sft)
 
     # 8. kilat profile
-    p_prof = subparsers.add_parser(
-        "profile",
-        help="Run 3-level VRAM breakdown, steady-state profiler, and throughput optimizer",
-    )
+    p_prof = subparsers.add_parser("profile", help="Run 3-level VRAM breakdown, steady-state profiler, and throughput optimizer")
     p_prof.add_argument("-c", "--config", type=str, required=True, help="Path to YAML config file")
     p_prof.add_argument("--set", action="append", default=[], help="Config override key=value")
     p_prof.add_argument("--optimize", action=ACTION_STORE_TRUE, help="Search best (micro_batch, grad_accum) for tok/s")
     p_prof.add_argument("--snapshot-out", type=str, default=None, help="Dump PyTorch CUDA memory snapshot (.pickle)")
     p_prof.add_argument("--json", action=ACTION_STORE_TRUE, help="Emit JSON output")
-    p_prof.set_defaults(handler=_cmd_profile)
+    p_prof.set_defaults(handler=run_profile_cli)
 
     return parser
 

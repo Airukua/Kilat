@@ -11,6 +11,8 @@
 """
 from __future__ import annotations
 
+import argparse
+import json
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -22,6 +24,8 @@ ADAM_BYTES_PER_PARAM = 8  # AdamW exp_avg + exp_avg_sq (fp32)
 STATIC_BYTES_PER_PARAM_AMP = 16  # fp32 weights (4) + grads (4) + AdamW m,v (8)
 STATIC_BYTES_PER_PARAM_FP32 = 16
 MAX_GROWTH = 4  # never try more than 4x the configured micro batch
+_KEY_MICRO = "micro_batch"
+_KEY_ACCUM = "grad_accum"
 
 
 def micro_batch_candidates(effective_batch: int, configured: int) -> List[int]:
@@ -171,8 +175,8 @@ def profile_steady_state(
         peak_res_mb = torch.cuda.max_memory_reserved(device) / (1024**2)
         tok_s = (steps * micro_batch * grad_accum * seq_len) / max(dt, 1e-9)
         return {
-            "micro_batch": micro_batch,
-            "grad_accum": grad_accum,
+            _KEY_MICRO: micro_batch,
+            _KEY_ACCUM: grad_accum,
             "static_mb": round(static_mb, 1),
             "dyn_act_mb": round(max(0.0, peak_alloc_mb - static_mb), 1),
             "peak_alloc_mb": round(peak_alloc_mb, 1),
@@ -251,12 +255,12 @@ def optimize_vram_config(
                 if res["peak_reserved_mb"] <= budget_mb:
                     fitting.append(res)
             except torch.OutOfMemoryError:
-                trials.append({"micro_batch": mb, "grad_accum": ga, "recompute": recomp_mode, "status": "OOM"})
+                trials.append({_KEY_MICRO: mb, _KEY_ACCUM: ga, "recompute": recomp_mode, "status": "OOM"})
                 torch.cuda.empty_cache()
         if fitting:
             best = max(fitting, key=lambda r: float(r["tok_s"]))
             set_selective_recompute(model, recomp_mode)
-            return int(best["micro_batch"]), recomp_mode, trials
+            return int(best[_KEY_MICRO]), recomp_mode, trials
 
     set_selective_recompute(model, "full")
     return candidates[-1], "full", trials
@@ -315,3 +319,65 @@ def apply_auto_micro_batch(cfg: Any, model: nn.Module, device: torch.device, ver
         ]
     )
     return True
+
+
+def run_profile_cli(args: argparse.Namespace) -> int:
+    """Run Level 1-3 VRAM breakdown, steady-state profiling, and optional throughput optimization."""
+    from kilat.configs.main_config import MainConfig
+    from kilat.engine.optimizer import resolve_amp_dtype
+    from kilat.models.transformer import KilatTransformer
+
+    cfg = MainConfig.from_yaml(args.config)
+    if args.set:
+        cfg.apply_overrides(args.set)
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model = KilatTransformer(cfg.model).to(device)
+    micro = int(cfg.dataloader.train_batch_size)
+    accum = int(cfg.training.gradient_accumulation_steps)
+    seq_len = int(cfg.dataloader.max_seq_length)
+    precision = str(cfg.training.precision)
+
+    level1 = estimate_vram_breakdown(model, micro_batch=micro, seq_len=seq_len, precision=precision)
+    out: Dict[str, Any] = {"level1_analytical_mb": level1}
+
+    if device.type == "cuda":
+        amp_dtype = resolve_amp_dtype(precision)
+        out["level2_steady_state"] = profile_steady_state(
+            model,
+            micro_batch=micro,
+            grad_accum=accum,
+            seq_len=seq_len,
+            vocab=int(cfg.model.vocab_size),
+            device=device,
+            amp_dtype=amp_dtype,
+            steps=2,
+            snapshot_path=args.snapshot_out,
+        )
+        if args.optimize:
+            best_mb, recomp, trials = optimize_vram_config(
+                model,
+                effective_batch=micro * accum,
+                configured=micro,
+                seq_len=seq_len,
+                vocab=int(cfg.model.vocab_size),
+                device=device,
+                amp_dtype=amp_dtype,
+            )
+            out["level3_recommended"] = {
+                _KEY_MICRO: best_mb,
+                _KEY_ACCUM: (micro * accum) // best_mb,
+                "recompute": recomp,
+                "trials": trials,
+            }
+
+    if args.json:
+        print(json.dumps(out, indent=2))
+    else:
+        print(f"Level 1 Analytical: {level1}")
+        if "level2_steady_state" in out:
+            print(f"Level 2 Steady-State: {out['level2_steady_state']}")
+        if "level3_recommended" in out:
+            rec = out["level3_recommended"]
+            print(f"Level 3 Recommended: {rec[_KEY_MICRO]}x{rec[_KEY_ACCUM]} (recompute={rec['recompute']})")
+    return 0
