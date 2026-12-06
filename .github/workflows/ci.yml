@@ -120,3 +120,4 @@ jobs:
       - name: Validate distribution artifacts
         run: |
           twine check dist/*
+          python tools/audit_artifacts.py dist/
