@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #     "marimo>=0.10.0",
-#     "kilat @ git+https://github.com/Airukua/Kilat.git",
+#     "kilat",
 # ]
 # ///
 """Kilat General Pretraining (Dense or MoE)"""

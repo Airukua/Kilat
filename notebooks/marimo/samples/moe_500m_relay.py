@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #     "marimo>=0.10.0",
-#     "kilat @ git+https://github.com/Airukua/Kilat.git",
+#     "kilat",
 #     "datasets>=2.18.0",
 #     "safetensors>=0.4.0",
 #     "huggingface_hub>=0.23.0",
