@@ -1,0 +1,60 @@
+rules:
+  - id: kilat-torch-load-without-weights-only
+    patterns:
+      - pattern: torch.load(...)
+      - pattern-not: torch.load(..., weights_only=True, ...)
+    message: >-
+      Kilat security contract (SEC-DESER-1): torch.load() must explicitly pass
+      weights_only=True to prevent pickle RCE on untrusted checkpoints.
+    languages: [python]
+    severity: ERROR
+
+  - id: kilat-unsafe-yaml-load
+    pattern-either:
+      - pattern: yaml.load(...)
+      - pattern: yaml.unsafe_load(...)
+      - pattern: yaml.full_load(...)
+    message: >-
+      Kilat security contract (SEC-DESER-3): use yaml.safe_load() instead of
+      unsafe YAML loaders.
+    languages: [python]
+    severity: ERROR
+
+  - id: kilat-trust-remote-code-enabled
+    pattern: $FUNC(..., trust_remote_code=True, ...)
+    message: >-
+      Kilat security contract (SEC-RCE-1): trust_remote_code=True is forbidden
+      in src/kilat/ to prevent remote code execution from Hub repositories.
+    languages: [python]
+    severity: ERROR
+
+  - id: kilat-unsafe-pickle-loader
+    pattern-either:
+      - pattern: pickle.load(...)
+      - pattern: pickle.loads(...)
+      - pattern: dill.load(...)
+      - pattern: cloudpickle.load(...)
+      - pattern: joblib.load(...)
+      - pattern: numpy.load(..., allow_pickle=True, ...)
+      - pattern: np.load(..., allow_pickle=True, ...)
+    message: >-
+      Kilat security contract (SEC-DESER-2): unsafe pickle-based deserialization
+      is forbidden on model/training artifacts; prefer safetensors or weights_only=True.
+    languages: [python]
+    severity: ERROR
+
+  - id: kilat-dynamic-import-without-allowlist
+    patterns:
+      - pattern: importlib.import_module($MOD, ...)
+      - pattern-not-inside: |
+          assert_trusted_module($MOD)
+          ...
+      - pattern-not-inside: |
+          assert_trusted_module(...)
+          ...
+          importlib.import_module($MOD, ...)
+    message: >-
+      Kilat security contract (SEC-IMPORT-1): dynamic importlib.import_module()
+      must be preceded by kilat.utils.security.assert_trusted_module().
+    languages: [python]
+    severity: ERROR

@@ -72,6 +72,7 @@ dev = [
     "types-tqdm>=4.66",
     "pip-audit>=2.7",
     "hypothesis>=6.100.0",
+    "modelscan>=0.8.0",
     "setuptools>=84.1.0",
 ]
 

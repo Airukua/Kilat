@@ -51,7 +51,7 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install semgrep
-          semgrep scan --config p/python --config p/secrets --error src/kilat
+          semgrep scan --config p/python --config p/secrets --config security/semgrep.yaml --error src/kilat
 
   license-and-sbom:
     name: License Compliance & SBOM
