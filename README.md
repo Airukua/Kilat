@@ -1,28 +1,35 @@
-<div align="center">
-
-# Kilat
-
-**A PyTorch framework for training and serving sub-quadratic hybrid language models on a single GPU.**
-
-Kilat combines linear-time **Global Exponential Decay** layers with **Latent Multi-Head Attention (MLA)** and optional **DeepSeekMoE** feed-forward blocks, cutting KV-cache size and peak training VRAM without sacrificing throughput.
-
-[![PyPI](https://img.shields.io/pypi/v/kilat?style=flat-square&color=blue)](https://pypi.org/project/kilat/)
-[![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-Kilat2.0--150M--MoE--Base-FFD21E?style=flat-square)](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base)
-[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square)](https://www.python.org/downloads/)
-[![PyTorch 2.0+](https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white)](https://pytorch.org/)
-[![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square)](https://github.com/Airukua/Kilat/blob/main/LICENSE)
-
 <p align="center">
   <img src="https://raw.githubusercontent.com/Airukua/Kilat/main/images/illustration.png" alt="Kilat architecture overview" width="720" />
 </p>
 
-</div>
+<h1 align="center">Kilat</h1>
 
----
+<p align="center">
+  <b>A PyTorch framework for training and serving sub-quadratic hybrid language models on a single GPU.</b>
+</p>
+
+<p align="center">
+  <a href="https://pypi.org/project/kilat/"><img src="https://img.shields.io/pypi/v/kilat?style=flat-square&color=blue" alt="PyPI" /></a>
+  <a href="https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20HuggingFace-Kilat2.0--150M--MoE--Base-FFD21E?style=flat-square" alt="Hugging Face" /></a>
+  <a href="https://www.python.org/downloads/"><img src="https://img.shields.io/badge/python-3.10%2B-blue?style=flat-square" alt="Python 3.10+" /></a>
+  <a href="https://pytorch.org/"><img src="https://img.shields.io/badge/PyTorch-2.0%2B-EE4C2C?style=flat-square&logo=pytorch&logoColor=white" alt="PyTorch 2.0+" /></a>
+  <a href="https://github.com/Airukua/Kilat/blob/main/LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-blue.svg?style=flat-square" alt="License: Apache 2.0" /></a>
+</p>
+
+<p align="center">
+  <a href="#installation">Installation</a> •
+  <a href="#quick-tour">Quick Tour</a> •
+  <a href="#architecture">Architecture</a> •
+  <a href="#benchmarks">Benchmarks</a> •
+  <a href="#cli--training">CLI & Training</a> •
+  <a href="#assurance--security">Assurance & Security</a>
+</p>
+
+Kilat combines linear-time **Global Exponential Decay** layers with **Latent Multi-Head Attention (MLA)** and optional **DeepSeekMoE** feed-forward blocks, cutting KV-cache size and peak training VRAM without sacrificing throughput.
 
 ## Installation
 
-Requires Python 3.10+ and PyTorch 2.0+ (CUDA enables the Triton kernels):
+Kilat is tested on Python 3.10+ and PyTorch 2.0+ (CUDA enables the Triton kernels):
 
 ```bash
 pip install kilat
@@ -40,9 +47,7 @@ pip install -e ".[dev]"
 
 Optional extras: `kilat[integrations]` (PEFT, TRL, FastAPI serving), `kilat[benchmark]`, `kilat[reporting]`.
 
----
-
-## Pre-trained Model
+## Quick Tour
 
 [**`AiRukua/Kilat2.0-150M-MoE-Base`**](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base) is a 151.5M-parameter (66.5M active per token) hybrid MoE base model trained from scratch on 10B tokens of [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) at 2,048-token context (Apache 2.0).
 
@@ -76,9 +81,7 @@ outputs = model.generate(
 print(tokenizer.decode(outputs[0], skip_special_tokens=True))
 ```
 
-Note: this is a base completion model, not an instruction-tuned assistant; `repetition_penalty` and `no_repeat_ngram_size` prevent small-model looping.
-
----
+> **Note:** This is a base completion model, not an instruction-tuned assistant; `repetition_penalty` and `no_repeat_ngram_size` prevent small-model looping.
 
 ## Architecture
 
@@ -97,8 +100,6 @@ Layer layouts include `macro_synergy` (alternating Decay and MLA layers, used in
 | KV cache at 2,048 tokens | 36.00 MB | **3.01 MB** (12× smaller) |
 | KV cache at 8,192 tokens | 144.00 MB | **12.01 MB** (12× smaller; 4× vs 3:1 GQA) |
 | Associative recall (MQAR, micro suite) | High | **99.76%** |
-
----
 
 ## Benchmarks
 
@@ -125,8 +126,6 @@ At `N=4096, B=8`, Kilat MoE sustains ~275k tok/s in ~15 GB, compared to HF Mixtr
 </p>
 
 > **Methodology.** `MFU = 6 × active_params × tok/s ÷ 503.8 TFLOPS` (Blackwell dense BF16 peak, FP32 accumulate; tied `lm_head` counted once, quadratic attention FLOPs excluded). Values marked `~` are read from the benchmark plots as of commit [`8cb9ce1`](https://github.com/Airukua/Kilat/blob/8cb9ce1eb1cac0fbb881235f92216191b46a9ca6/notebooks/kilat_vs_hf_benchmark_marimo.py). Config-driven benchmarks (FineWeb-Edu time-to-quality with a shared tokenizer, CE precision agreement, memory scaling) live in [`benchmarking/`](https://github.com/Airukua/Kilat/tree/main/benchmarking).
-
----
 
 ## CLI & Training
 
@@ -167,9 +166,7 @@ kilat export-hf \
 
 See [`configs/README.md`](https://github.com/Airukua/Kilat/blob/main/configs/README.md) and [`notebooks/README.md`](https://github.com/Airukua/Kilat/blob/main/notebooks/README.md) for preset details.
 
----
-
-## Assurance & Fault Injection
+## Assurance & Security
 
 Kilat includes pre-flight mathematical gates and an active fault-injection suite (`kilat chaos`) to catch silent training failures (detached gradients, causal leaks, FP16 underflow/overflow, MoE router collapse, corrupt checkpoint resumes):
 
@@ -179,9 +176,7 @@ kilat chaos -s all
 kilat chaos -s hf
 ```
 
-Checkpoints are written atomically with a SHA-256 manifest and full RNG state; serialized artifacts are loaded with `torch.load(..., weights_only=True)` (see [`SECURITY.md`](https://github.com/Airukua/Kilat/blob/main/SECURITY.md)).
-
----
+Checkpoints are written atomically with a SHA-256 manifest and full RNG state, and serialized artifacts are loaded with `torch.load(..., weights_only=True)`. CI enforces Ruff SAST, Semgrep custom rules, CodeQL, Gitleaks, `pip-audit`, license compliance, ModelScan, CycloneDX SBOMs, and PyPI distribution artifact audits (see [`SECURITY.md`](https://github.com/Airukua/Kilat/blob/main/SECURITY.md)).
 
 ## Project Status & Structure
 
@@ -209,11 +204,10 @@ Kilat/
 ├── configs/              # Model/training presets, benchmark and certification configs
 ├── notebooks/            # Pre-training and post-training notebooks
 ├── benchmarking/         # Molab and Colab benchmark entrypoints
-├── tests/                # 1,170+ unit, invariant, integration, and chaos tests
+├── security/             # Custom Semgrep rules for Kilat security contracts
+├── tests/                # Unit, invariant, integration, fuzz, and chaos tests
 └── docs/                 # Mathematical specifications and architecture plans
 ```
-
----
 
 ## Contributing & License
 
@@ -221,13 +215,21 @@ Pull requests and issue reports are welcome. Please review [`CONTRIBUTING.md`](h
 
 Licensed under the [Apache 2.0 License](https://github.com/Airukua/Kilat/blob/main/LICENSE).
 
+## Citation
+
+If you use Kilat in your research or applications, please cite it using the BibTeX entry below:
+
 ```bibtex
-@misc{kilat2026,
-  author       = {Abdul Wahid Rukua},
+@misc{rukua2026kilat,
+  author       = {Rukua, Abdul Wahid},
   title        = {Kilat: Kernelized Lightweight Attention Transformer with Hybrid Macro-Synergy and Sparse MoE},
   year         = {2026},
+  version      = {2.0.2},
   publisher    = {GitHub},
-  howpublished = {\url{https://github.com/Airukua/Kilat}}
+  journal      = {GitHub repository},
+  url          = {https://github.com/Airukua/Kilat},
+  howpublished = {\url{https://github.com/Airukua/Kilat}},
+  license      = {Apache-2.0}
 }
 ```
 

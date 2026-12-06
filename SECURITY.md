@@ -52,7 +52,9 @@ The table below outlines our threat vectors, corresponding risks, and enforced a
 | **Hugging Face Hub Repositories** | Upstream repository hijacking & supply-chain tampering | Support for immutable commit SHA pinning (`revision=<40-hex SHA>`); enforced via `KILAT_REQUIRE_PINNED_REVISION=1` | `SEC-HUB-1` |
 | **Remote Code Execution in Core** | Supply-chain compromise via uninspected remote code | Literal `trust_remote_code=True` is prohibited within core library `src/`; remote code requires explicit opt-in | `SEC-RCE-1`<br>`SEC-RCE-2` |
 | **Shell & Subprocess Invocations** | Command injection via unsanitized strings | `shell=True` is forbidden in `subprocess` calls; arguments must be tokenized lists | `SEC-SHELL-1` |
+| **Serving CORS Policy** (`openai_server.py`) | Wildcard cross-origin credential exposure | Cross-origin requests disabled by default; explicit origins required via `KILAT_CORS_ORIGINS` (never `allow_credentials=True` with `*`) | `SEC-CORS-1` |
 | **Cache & LoRA State Tampering** | Silent gradient corruption or state drift | Invariant validation & chaos testing (`HFC-01`..`HFC-08`) preventing dynamic cache mismatches | `INV-LORA-1` |
+| **PyPI Distribution & Supply Chain** | Leaked `.env`/checkpoints, `.pth` hooks, or unverified artifacts | Pre-publish `tools/audit_artifacts.py` check, CycloneDX SBOM, and PyPI Trusted Publishing (OIDC) | `SEC-DIST-1` |
 
 ---
 
@@ -81,6 +83,12 @@ Gate 0 runs as the mandatory initial step of Kilat's 6-Gate Pre-Flight verificat
 kilat verify --config configs/laptop_cpu.yaml
 ```
 
+### 4. Continuous CI/CD & Supply-Chain Security (v2.0.2+)
+- **Semgrep SAST (`security/semgrep.yaml`)**: Enforces Kilat's contracts (`torch.load(..., weights_only=True)`, `yaml.safe_load`, no `trust_remote_code=True`, `assert_trusted_module` before `importlib.import_module`) alongside `p/python` and `p/secrets`.
+- **CodeQL Semantic Analysis (`.github/workflows/codeql.yml`)**: Runs semantic taint/data-flow analysis across Python and GitHub Actions.
+- **Secrets, License & CVE Audits (`.github/workflows/security.yml`)**: Runs Gitleaks across full Git history, `pip-licenses` (blocking GPL/AGPL copyleft dependencies), `pip-audit`, and CycloneDX SBOM generation.
+- **Artifact & Serialization Assurance**: `tools/audit_artifacts.py` scans built `.whl`/`.tar.gz` archives before PyPI publishing; `Protect AI ModelScan` (`tests/unit/utils/test_modelscan_artifacts.py`) and `Hypothesis` property-based fuzzing (`tests/fuzz/test_security_fuzz.py`) verify serialization and Layer-0 security guards.
+
 ---
 
 ## Operator Hardening Checklist
@@ -92,6 +100,7 @@ When deploying Kilat in production training clusters, fine-tuning environments, 
 - [x] **Use Safetensors Exclusively**: When exporting or publishing weights, always use `use_safetensors=True` (`model.safetensors`), which prevents arbitrary code execution vulnerabilities native to Python pickle.
 - [x] **Validate Checkpoint Manifests**: Verify SHA-256 hashes generated in `checkpoint_manifest.json` before loading weights on remote cluster nodes.
 - [x] **Isolate Environment Secrets**: Never hardcode API tokens or credentials (`HF_TOKEN`, `WANDB_API_KEY`) in scripts or configs; always inject them via environment variables or secret managers.
+- [x] **Restrict Serving CORS**: When running the OpenAI-compatible server, set `KILAT_CORS_ORIGINS` only to explicit trusted origins; leave unset to disable cross-origin access by default.
 - [x] **Run Chaos Pre-Flight**: Run `kilat chaos -s all` and `kilat chaos -s hf` to verify resilience against memory leaks, state corruption, and adversarial inputs.
 
 ---
