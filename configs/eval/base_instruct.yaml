@@ -15,7 +15,7 @@ models:
 perplexity:
   eval_base: true
   eval_instruct: false  # Optional for Instruct; set true if you want Instruct PPL too
-  dataset_name: wikitext
+  dataset_name: Salesforce/wikitext
   dataset_config: wikitext-2-raw-v1
   split: test
   seq_len: 1024

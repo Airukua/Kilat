@@ -37,6 +37,7 @@ class _DummyLM(nn.Module):
 def test_load_eval_suite_config_validates_yaml() -> None:
     cfg = load_eval_suite_config(Path("configs/eval/base_instruct.yaml"))
     assert cfg.models.batch_size == 1
+    assert "/" in cfg.perplexity.dataset_name
     assert "hellaswag" in cfg.lm_eval.shared_tasks
     assert "ifeval" in cfg.lm_eval.instruct_only_tasks
 
