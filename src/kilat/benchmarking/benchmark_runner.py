@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 import torch
 
-from kilat.benchmarking import arms, component_numerics, loss_ablation, mqar_benchmark, plots, stability
+from kilat.benchmarking import arms, component_numerics, eval_suite, loss_ablation, mqar_benchmark, plots, stability
 from kilat.benchmarking.benchmark_config import BenchmarkConfig, fetch_benchmark_config, load_benchmark_config
 from kilat.benchmarking.results import append_rows_csv, compare_to_reference, environment_record, resolve_commit
 from kilat.benchmarking.recipe import autocast_setting, build_optimizer, optimizer_step
@@ -246,3 +246,81 @@ def vram_fit_check(run: BenchmarkRun) -> Any:
                   f"(fits {row['fits_parallel']} at once), {n_runs} runs: <= {hours:.1f} h sequential, "
                   f"~{row['est_hours_parallel']:.1f} h with parallel_runs={parallel}, {row['status']}")
     return pd.DataFrame(rows)
+
+
+@dataclass
+class EvalRun:
+    config: eval_suite.EvalSuiteConfig
+    env: Dict[str, Any]
+    out: Path
+    device: torch.device
+
+
+def start_eval_run(config_name: str, ref: str, repo: str) -> EvalRun:
+    """Initialize a Base vs Instruct evaluation run (pinning commit and loading config)."""
+    commit = installed_commit() or resolve_commit(ref, repo)
+    os.environ["KILAT_COMMIT"] = commit
+    local = Path("configs/eval") / f"{config_name}.yaml"
+    source = local if local.exists() else eval_suite.fetch_eval_config(config_name, commit, repo, "configs_fetched")
+    config = eval_suite.load_eval_suite_config(source)
+    out = Path(config.output.directory)
+    out.mkdir(parents=True, exist_ok=True)
+    (out / "config.json").write_text(json.dumps(config.to_dict(), indent=2))
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return EvalRun(config, environment_record(config.name), out, device)
+
+
+def run_base_eval_phase(
+    run: EvalRun,
+    quick: bool = False,
+    model_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Evaluate Base checkpoint separately: Validation PPL + shared capability tasks."""
+    import pandas as pd
+
+    target_model = model_id or run.config.models.base_model_id
+    limit = run.config.lm_eval.quick_limit if quick else run.config.lm_eval.full_limit
+    ppl_row = None
+    if run.config.perplexity.eval_base:
+        ppl_row = eval_suite.evaluate_perplexity_on_dataset(target_model, run.config, run.device)
+        append_rows_csv([{"stage": "base", **ppl_row}], run.out / "base_ppl.csv", run.env)
+    scores = eval_suite.run_lm_eval_stage(
+        "base", target_model, run.config.lm_eval.shared_tasks, run.config, run.env,
+        run.device, run.out / "base_eval_results.csv", limit, use_chat_template=False,
+    )
+    return {"model_id": target_model, "ppl": pd.DataFrame([ppl_row]) if ppl_row else None, "scores": scores}
+
+
+def run_instruct_eval_phase(
+    run: EvalRun,
+    quick: bool = False,
+    model_id: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Evaluate SFT/Instruct checkpoint separately: shared tasks + IFEval + instruction probes."""
+    import pandas as pd
+
+    target_model = model_id or run.config.models.instruct_model_id
+    limit = run.config.lm_eval.quick_limit if quick else run.config.lm_eval.full_limit
+    ppl_row = None
+    if run.config.perplexity.eval_instruct:
+        ppl_row = eval_suite.evaluate_perplexity_on_dataset(target_model, run.config, run.device)
+        append_rows_csv([{"stage": "instruct", **ppl_row}], run.out / "instruct_ppl.csv", run.env)
+    tasks = list(run.config.lm_eval.shared_tasks) + list(run.config.lm_eval.instruct_only_tasks)
+    scores = eval_suite.run_lm_eval_stage(
+        "instruct", target_model, tasks, run.config, run.env,
+        run.device, run.out / "instruct_eval_results.csv", limit, use_chat_template=True,
+    )
+    probes = eval_suite.run_instruction_probes(target_model, run.config, run.env, run.device, run.out / "instruct_probes.csv")
+    return {
+        "model_id": target_model,
+        "ppl": pd.DataFrame([ppl_row]) if ppl_row else None,
+        "scores": scores,
+        "probes": probes,
+    }
+
+
+def compare_base_vs_instruct(run: EvalRun, base_scores: Any, instruct_scores: Any) -> Any:
+    """Build side-by-side Base vs Instruct delta table (never merges into one score)."""
+    return eval_suite.build_base_instruct_comparison(
+        base_scores, instruct_scores, run.out / "base_vs_instruct_comparison.csv"
+    )
