@@ -2,6 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #     "marimo>=0.10.0",
+#     "torchvision",
 #     "kilat[benchmark,eval] @ git+https://github.com/Airukua/Kilat.git@main",
 # ]
 # ///
