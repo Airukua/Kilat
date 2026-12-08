@@ -15,12 +15,13 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
 ]
 authors = [
     { name = "Abdul Wahid Rukua", email = "rukuaabdulwahid@gmail.com" },
 ]
 dependencies = [
-    "torch>=2.0",
+    "torch>=2.4",
     "transformers>=4.40",
     "tqdm>=4.66",
     "pyarrow>=14.0",
