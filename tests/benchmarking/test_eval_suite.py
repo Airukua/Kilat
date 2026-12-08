@@ -1,14 +1,15 @@
-"""CPU unit tests for Base vs SFT/Instruct evaluation suite."""
+"""CPU unit & numerical invariance tests for the pure lm-eval Base vs Instruct suite."""
 from __future__ import annotations
 
+import sys
+import types
 from pathlib import Path
-from types import SimpleNamespace
+from typing import Any, Dict, List
 from unittest.mock import patch
 
 import pandas as pd
 import pytest
 import torch
-import torch.nn as nn
 
 from kilat.benchmarking.benchmark_runner import (
     EvalRun,
@@ -18,77 +19,157 @@ from kilat.benchmarking.benchmark_runner import (
 )
 from kilat.benchmarking.eval_suite import (
     build_base_instruct_comparison,
-    compute_sliding_perplexity,
+    group_task_specs,
     load_eval_suite_config,
 )
+from kilat.configs import KilatConfig
+from kilat.models.transformer import KilatTransformer
+
+_FEWSHOT = "num_fewshot"
 
 
-class _DummyLM(nn.Module):
-    def __init__(self, vocab_size: int) -> None:
-        super().__init__()
-        self.proj = nn.Linear(1, vocab_size, bias=False)
-
-    def forward(self, input_ids: torch.Tensor) -> SimpleNamespace:
-        batch, seq = input_ids.shape
-        logits = torch.zeros((batch, seq, self.proj.out_features), dtype=torch.float32)
-        return SimpleNamespace(logits=logits)
-
-
-def test_load_eval_suite_config_validates_yaml() -> None:
+def test_load_eval_suite_config_covers_serious_benchmarks() -> None:
     cfg = load_eval_suite_config(Path("configs/eval/base_instruct.yaml"))
-    assert cfg.models.batch_size == 1
-    assert "/" in cfg.perplexity.dataset_name
-    assert "hellaswag" in cfg.lm_eval.shared_tasks
-    assert "ifeval" in cfg.lm_eval.instruct_only_tasks
+    assert cfg.models.mc_batch_size == "auto"
+    assert cfg.models.max_batch_size >= 1
+    assert cfg.models.gen_batch_size == 1
+    assert cfg.lm_eval.full_limit is None
+
+    base_only = {t["task"] for t in cfg.lm_eval.base_only_tasks}
+    shared = {t["task"]: t for t in cfg.lm_eval.shared_tasks}
+    inst_only = {t["task"] for t in cfg.lm_eval.instruct_only_tasks}
+
+    assert {"wikitext", "lambada_openai"} <= base_only
+    assert {"mmlu", "hellaswag", "piqa", "arc_easy", "arc_challenge", "winogrande", "boolq", "gsm8k", "belebele_ind_Latn"} <= set(shared)
+    assert shared["mmlu"][_FEWSHOT] == 5
+    assert shared["mmlu"]["kind"] == "mc"
+    assert shared["gsm8k"]["kind"] == "gen"
+    assert {"ifeval", "truthfulqa_mc2"} <= inst_only
 
     bad = cfg.to_dict()
-    bad["perplexity"]["stride"] = bad["perplexity"]["seq_len"] + 1
-    with pytest.raises(ValueError, match="stride"):
+    bad["lm_eval"]["shared_tasks"][0]["kind"] = "invalid"
+    with pytest.raises(ValueError, match="kind"):
         load_eval_suite_config(bad)
 
-
-def test_compute_sliding_perplexity_uniform_logits() -> None:
-    vocab = 16
-    model = _DummyLM(vocab)
-    ids = torch.arange(10, dtype=torch.long) % vocab
-    loss, ppl, n_tokens = compute_sliding_perplexity(model, ids, seq_len=6, stride=4, device=torch.device("cpu"))
-    assert n_tokens == 9
-    assert loss == pytest.approx(torch.log(torch.tensor(float(vocab))).item(), rel=1e-4)
-    assert ppl == pytest.approx(float(vocab), rel=1e-4)
+    bad_bs = cfg.to_dict()
+    bad_bs["models"]["mc_batch_size"] = 0
+    with pytest.raises(ValueError, match="mc_batch_size"):
+        load_eval_suite_config(bad_bs)
 
 
-def test_base_and_instruct_phases_stay_separated(tmp_path: Path) -> None:
-    cfg = load_eval_suite_config(Path("configs/eval/base_instruct.yaml"))
-    run = EvalRun(cfg, {"commit": "test", "config": "eval_base_instruct"}, tmp_path, torch.device("cpu"))
+def test_right_padded_batching_is_mathematically_invariant_on_kilat() -> None:
+    """Proves lm_eval's right-padded batch_size='auto' matches batch_size=1 on KilatTransformer."""
+    torch.manual_seed(0)
+    model = KilatTransformer(
+        KilatConfig(vocab_size=64, n_embd=32, n_layer=2, n_head=2, max_position_embeddings=32, ffn_mode="dense")
+    )
+    model.eval()
+    seq_a = torch.tensor([[3, 7, 11, 2, 19, 5, 13]], dtype=torch.long)
+    seq_b = torch.tensor([[1, 4, 9, 12, 6, 8, 10, 14, 15, 16, 17, 18]], dtype=torch.long)
+    seq_a_padded = torch.cat([seq_a, torch.zeros((1, 5), dtype=torch.long)], dim=1)
+    batched = torch.cat([seq_a_padded, seq_b], dim=0)
 
-    base_df = pd.DataFrame([
-        {"stage": "base", "model_id": "base", "task": "hellaswag", "metric": "acc_norm,none", "value": 0.35},
+    with torch.no_grad():
+        logits_single = model(seq_a).logits
+        logits_batched = model(batched).logits
+
+    assert torch.allclose(logits_batched[0, : seq_a.size(1)], logits_single[0], atol=1e-5)
+
+
+def test_group_task_specs_separates_mc_and_gen_by_fewshot() -> None:
+    groups = group_task_specs([
+        {"task": "piqa", _FEWSHOT: 0, "kind": "mc"},
+        {"task": "boolq", _FEWSHOT: 0, "kind": "mc"},
+        {"task": "mmlu", _FEWSHOT: 5, "kind": "mc"},
+        {"task": "gsm8k", _FEWSHOT: 5, "kind": "gen"},
     ])
-    inst_df = pd.DataFrame([
-        {"stage": "instruct", "model_id": "inst", "task": "hellaswag", "metric": "acc_norm,none", "value": 0.42},
-        {"stage": "instruct", "model_id": "inst", "task": "ifeval", "metric": "prompt_level_strict_acc,none", "value": 0.28},
-    ])
-    fake_ppl = {"model_id": "base", "dataset": "wikitext", "val_loss": 3.0, "perplexity": 20.09, "tokens_evaluated": 100, "dtype": "float32"}
+    assert ("mc", 0, ["piqa", "boolq"]) in groups
+    assert ("mc", 5, ["mmlu"]) in groups
+    assert ("gen", 5, ["gsm8k"]) in groups
 
-    with (
-        patch("kilat.benchmarking.eval_suite.evaluate_perplexity_on_dataset", return_value=fake_ppl),
-        patch("kilat.benchmarking.eval_suite.run_lm_eval_stage", side_effect=[base_df, inst_df]),
-        patch("kilat.benchmarking.eval_suite.run_instruction_probes", return_value=pd.DataFrame([{"id": "p1"}])),
-    ):
-        b_out = run_base_eval_phase(run, quick=True)
-        i_out = run_instruct_eval_phase(run, quick=True)
 
-    cmp_df = compare_base_vs_instruct(run, b_out["scores"], i_out["scores"])
-    assert set(cmp_df["scope"]) == {"shared", "instruct_only"}
-    shared = cmp_df[cmp_df["task"] == "hellaswag"].iloc[0]
-    assert shared["delta_instruct_minus_base"] == pytest.approx(0.07)
-    ifeval = cmp_df[cmp_df["task"] == "ifeval"].iloc[0]
-    assert pd.isna(ifeval["base_score"])
+def test_single_hflm_per_stage_and_separated_base_vs_instruct(tmp_path: Path) -> None:
+    cfg = load_eval_suite_config({
+        "name": "tiny_eval",
+        "output": {"directory": str(tmp_path), "github_repo": "Airukua/Kilat"},
+        "models": {
+            "base_model_id": "fake/base",
+            "instruct_model_id": "fake/instruct",
+            "trust_remote_code": True,
+            "mc_batch_size": "auto",
+            "max_batch_size": 32,
+            "gen_batch_size": 1,
+        },
+        "lm_eval": {
+            "base_only_tasks": [{"task": "wikitext", _FEWSHOT: 0, "kind": "mc"}],
+            "shared_tasks": [
+                {"task": "mmlu", _FEWSHOT: 5, "kind": "mc"},
+                {"task": "gsm8k", _FEWSHOT: 5, "kind": "gen"},
+            ],
+            "instruct_only_tasks": [{"task": "ifeval", _FEWSHOT: 0, "kind": "gen"}],
+            "full_limit": None,
+        },
+    })
+    run = EvalRun(cfg, {"commit": "test", "config_name": "tiny_eval"}, tmp_path, torch.device("cpu"))
+
+    hflm_inits: List[Dict[str, Any]] = []
+    eval_calls: List[Dict[str, Any]] = []
+
+    class _FakeHFLM:
+        def __init__(self, **kwargs: Any) -> None:
+            hflm_inits.append(kwargs)
+            self._batch_size = kwargs["batch_size"]
+            self.batch_size_per_gpu = kwargs["batch_size"]
+            self.tokenizer = types.SimpleNamespace(chat_template="{% for m in messages %}{% endfor %}")
+
+    def _fake_simple_evaluate(**kwargs: Any) -> Dict[str, Any]:
+        eval_calls.append(kwargs)
+        is_inst = kwargs["apply_chat_template"]
+        res: Dict[str, Dict[str, Any]] = {}
+        for t in kwargs["tasks"]:
+            if t == "mmlu":
+                res["mmlu"] = {"acc,none": 0.42 if is_inst else 0.35, "acc_stderr,none": 0.01}
+                res["mmlu_abstract_algebra"] = {"acc,none": 0.30, "acc_stderr,none": 0.05}
+            elif t == "wikitext":
+                res["wikitext"] = {"word_perplexity,none": 28.4}
+            elif t == "gsm8k":
+                res["gsm8k"] = {"exact_match,strict-match": 0.18 if is_inst else 0.08}
+            elif t == "ifeval":
+                res["ifeval"] = {"prompt_level_strict_acc,none": 0.31}
+        return {"results": res}
+
+    fake_lm_eval = types.ModuleType("lm_eval")
+    fake_lm_eval.simple_evaluate = _fake_simple_evaluate  # type: ignore[attr-defined]
+    fake_models = types.ModuleType("lm_eval.models")
+    fake_hf = types.ModuleType("lm_eval.models.huggingface")
+    fake_hf.HFLM = _FakeHFLM  # type: ignore[attr-defined]
+
+    with patch.dict(sys.modules, {"lm_eval": fake_lm_eval, "lm_eval.models": fake_models, "lm_eval.models.huggingface": fake_hf}):
+        base_out = run_base_eval_phase(run)
+        inst_out = run_instruct_eval_phase(run)
+
+    # Model loaded ONCE per stage (2 total: 1 Base + 1 Instruct), never reloaded per task group.
+    assert len(hflm_inits) == 2
+    assert hflm_inits[0]["pretrained"] == "fake/base"
+    assert hflm_inits[1]["pretrained"] == "fake/instruct"
+    # MC groups use 'auto'; gen groups use 1.
+    bs_by_task = {t: c["batch_size"] for c in eval_calls for t in c["tasks"]}
+    assert bs_by_task["mmlu"] == "auto"
+    assert bs_by_task["gsm8k"] == 1
+    assert bs_by_task["ifeval"] == 1
+    # Subtask tagged properly and excluded from top-level comparison.
+    assert bool(base_out["scores"].loc[base_out["scores"]["task"] == "mmlu_abstract_algebra", "is_subtask"].iloc[0])
+
+    cmp_df = compare_base_vs_instruct(run, base_out["scores"], inst_out["scores"])
+    assert "mmlu_abstract_algebra" not in set(cmp_df["task"])
+    assert set(cmp_df["scope"]) == {"base_only", "shared", "instruct_only"}
+    mmlu_row = cmp_df[cmp_df["task"] == "mmlu"].iloc[0]
+    assert mmlu_row["delta_instruct_minus_base"] == pytest.approx(0.07)
     assert (tmp_path / "base_vs_instruct_comparison.csv").exists()
 
 
 def test_build_base_instruct_comparison_handles_base_only(tmp_path: Path) -> None:
-    b = pd.DataFrame([{"task": "piqa", "metric": "acc,none", "value": 0.60}])
-    i = pd.DataFrame([{"task": "ifeval", "metric": "acc,none", "value": 0.25}])
+    b = pd.DataFrame([{"task": "piqa", "metric": "acc,none", "value": 0.60, "is_subtask": False}])
+    i = pd.DataFrame([{"task": "ifeval", "metric": "acc,none", "value": 0.25, "is_subtask": False}])
     out = build_base_instruct_comparison(b, i, tmp_path / "cmp.csv")
     assert set(out["scope"]) == {"base_only", "instruct_only"}

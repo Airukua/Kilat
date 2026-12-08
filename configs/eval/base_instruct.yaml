@@ -1,6 +1,7 @@
-# Base vs SFT/Instruct Evaluation Suite (Colab & molab).
+# Serious Base vs SFT/Instruct Evaluation Suite (100% EleutherAI lm-evaluation-harness).
+# Zero custom Kilat quality evaluators, zero self-written prompts.
 # Base and Instruct are ALWAYS evaluated and reported separately (never merged into one score).
-name: eval_base_instruct
+name: base_instruct
 output:
   directory: results/eval_base_instruct
   github_repo: Airukua/Kilat
@@ -9,51 +10,35 @@ models:
   base_model_id: AiRukua/Kilat2.0-150M-MoE-Base
   instruct_model_id: AiRukua/Kilat2.0-150M-MoE-Instruct
   trust_remote_code: true
-  # batch_size=1 avoids left-padding mismatch on Kilat HF export during batched loglikelihood/generation.
-  batch_size: 1
-
-perplexity:
-  eval_base: true
-  eval_instruct: false  # Optional for Instruct; set true if you want Instruct PPL too
-  dataset_name: Salesforce/wikitext
-  dataset_config: wikitext-2-raw-v1
-  split: test
-  seq_len: 1024
-  stride: 512
-  max_tokens: 65536
+  # Loglikelihood/MC tasks use right-padding in lm_eval (mathematically invariant on causal models),
+  # so "auto" saturates GPU VRAM cleanly up to max_batch_size (16-96 GB GPUs).
+  mc_batch_size: auto
+  max_batch_size: 64
+  # Generative tasks use left-padding in lm_eval when batch_size > 1; keep 1 for exact causal generation.
+  gen_batch_size: 1
 
 lm_eval:
-  # Shared tasks run on BOTH Base and Instruct (reported separately, plus Instruct - Base delta).
-  shared_tasks:
-    - hellaswag
-    - piqa
-    - arc_easy
-    - arc_challenge
-    - winogrande
-    - boolq
-    - gsm8k
-  # Tasks run ONLY on SFT / Instruct (never expected on Base).
-  instruct_only_tasks:
-    - ifeval
-  num_fewshot: 0
-  # Set to an integer (e.g. 50) for a quick Colab T4 smoke test, or null for the full benchmark on molab.
-  quick_limit: 50
-  full_limit: null
+  # Base-only language modeling & perplexity benchmarks (lm_eval standard).
+  base_only_tasks:
+    - {task: wikitext, num_fewshot: 0, kind: mc}
+    - {task: lambada_openai, num_fewshot: 0, kind: mc}
 
-instruction_probes:
-  max_new_tokens: 192
-  temperature: 0.0
-  do_sample: false
-  prompts:
-    - id: en_format_bullets
-      category: instruction_following
-      prompt: "List exactly 3 benefits of renewable energy as a numbered list (1., 2., 3.). Keep each item under 12 words."
-    - id: en_qa_reasoning
-      category: qa
-      prompt: "A baker makes 24 cookies and packs them equally into 4 boxes. How many cookies are in each box? Show your step briefly."
-    - id: id_instruct_summary
-      category: indonesian_eval
-      prompt: "Jelaskan secara singkat apa itu fotosintesis dalam bahasa Indonesia yang sederhana (maksimal 2 kalimat)."
-    - id: id_qa_math
-      category: indonesian_eval
-      prompt: "Budi membeli 3 buku seharga Rp15.000 per buku. Berapa total yang harus dibayar Budi?"
+  # Shared benchmarks run on BOTH Base and Instruct (reported separately + Instruct - Base delta).
+  shared_tasks:
+    - {task: hellaswag, num_fewshot: 10, kind: mc}
+    - {task: piqa, num_fewshot: 0, kind: mc}
+    - {task: arc_easy, num_fewshot: 0, kind: mc}
+    - {task: arc_challenge, num_fewshot: 25, kind: mc}
+    - {task: winogrande, num_fewshot: 5, kind: mc}
+    - {task: boolq, num_fewshot: 0, kind: mc}
+    - {task: mmlu, num_fewshot: 5, kind: mc}
+    - {task: belebele_ind_Latn, num_fewshot: 0, kind: mc}
+    - {task: gsm8k, num_fewshot: 5, kind: gen}
+
+  # Instruct-only benchmarks run ONLY on SFT / Instruct (never expected on Base).
+  instruct_only_tasks:
+    - {task: ifeval, num_fewshot: 0, kind: gen}
+    - {task: truthfulqa_mc2, num_fewshot: 0, kind: mc}
+
+  # Full scientific evaluation uses limit: null.
+  full_limit: null

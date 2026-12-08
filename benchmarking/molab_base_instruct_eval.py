@@ -6,7 +6,7 @@
 #     "kilat[benchmark,eval] @ git+https://github.com/Airukua/Kilat.git@main",
 # ]
 # ///
-"""Kilat Base vs SFT/Instruct Evaluation on molab. Config: configs/eval/base_instruct.yaml."""
+"""Kilat Base vs SFT/Instruct Evaluation on molab (100% lm-evaluation-harness)."""
 
 import marimo
 
@@ -26,12 +26,16 @@ def _():
     )
 
     run = start_eval_run("base_instruct", "main", "Airukua/Kilat")
+    _base_names = [t["task"] for t in run.config.lm_eval.base_only_tasks + run.config.lm_eval.shared_tasks]
+    _inst_names = [t["task"] for t in run.config.lm_eval.shared_tasks + run.config.lm_eval.instruct_only_tasks]
     mo.md(
         "# Kilat Base vs SFT/Instruct Evaluation (molab)\n\n"
-        "Evaluates **Base** and **SFT / Instruct** checkpoints **separately** (never mixed into one score), "
-        "then computes `Delta = Instruct - Base` on shared benchmarks.\n\n"
-        f"- **Base**: `{run.config.models.base_model_id}` (PPL + {', '.join(run.config.lm_eval.shared_tasks)})\n"
-        f"- **Instruct**: `{run.config.models.instruct_model_id}` (Shared + {', '.join(run.config.lm_eval.instruct_only_tasks)} + Probes)\n\n"
+        "100% **EleutherAI `lm-evaluation-harness`** (no custom Kilat quality evaluators, no self-written prompts). "
+        "**Base** and **SFT / Instruct** are evaluated separately (never merged into one score), using "
+        f"`mc_batch_size={run.config.models.mc_batch_size}` (cap `{run.config.models.max_batch_size}`) and "
+        f"`gen_batch_size={run.config.models.gen_batch_size}`.\n\n"
+        f"- **Base** (`{run.config.models.base_model_id}`): {', '.join(_base_names)}\n"
+        f"- **Instruct** (`{run.config.models.instruct_model_id}`): {', '.join(_inst_names)}\n\n"
         + "\n".join(f"- `{k}`: `{v}`" for k, v in run.env.items())
     )
     return compare_base_vs_instruct, mo, run, run_base_eval_phase, run_instruct_eval_phase
@@ -39,12 +43,11 @@ def _():
 
 @app.cell
 def _(mo, run):
-    quick_toggle = mo.ui.checkbox(value=False, label="Quick smoke mode (limit=50/task; uncheck for full eval)")
     base_input = mo.ui.text(value=run.config.models.base_model_id, label="Base model ID / path", full_width=True)
     instruct_input = mo.ui.text(value=run.config.models.instruct_model_id, label="Instruct model ID / path", full_width=True)
-    run_btn = mo.ui.run_button(label="▶ Run Base & Instruct Evaluation")
-    mo.vstack([quick_toggle, base_input, instruct_input, run_btn])
-    return base_input, instruct_input, quick_toggle, run_btn
+    run_btn = mo.ui.run_button(label="▶ Run Full Base & Instruct Evaluation (lm-eval)")
+    mo.vstack([base_input, instruct_input, run_btn])
+    return base_input, instruct_input, run_btn
 
 
 @app.cell
@@ -53,29 +56,23 @@ def _(
     compare_base_vs_instruct,
     instruct_input,
     mo,
-    quick_toggle,
     run,
     run_base_eval_phase,
     run_btn,
     run_instruct_eval_phase,
 ):
     mo.stop(not run_btn.value)
-    _base = run_base_eval_phase(run, quick=quick_toggle.value, model_id=base_input.value.strip() or None)
-    _inst = run_instruct_eval_phase(run, quick=quick_toggle.value, model_id=instruct_input.value.strip() or None)
+    _base = run_base_eval_phase(run, limit=None, model_id=base_input.value.strip() or None)
+    _inst = run_instruct_eval_phase(run, limit=None, model_id=instruct_input.value.strip() or None)
     _cmp = compare_base_vs_instruct(run, _base["scores"], _inst["scores"])
-    _blocks = [mo.md("## 1. Base Evaluation (Validation PPL + Shared Tasks)")]
-    if _base["ppl"] is not None:
-        _blocks.append(_base["ppl"])
-    _blocks.extend([
-        _base["scores"],
-        mo.md("## 2. SFT / Instruct Evaluation (Shared Tasks + IFEval)"),
-        _inst["scores"],
-        mo.md("## 3. Qualitative Instruction & Indonesian Probes"),
-        _inst["probes"],
-        mo.md("## 4. Side-by-Side Comparison (Base vs Instruct, Never Merged)"),
+    mo.vstack([
+        mo.md("## 1. Base Evaluation (Top-Level Benchmarks)"),
+        _base["scores"][~_base["scores"]["is_subtask"]],
+        mo.md("## 2. SFT / Instruct Evaluation (Top-Level Benchmarks)"),
+        _inst["scores"][~_inst["scores"]["is_subtask"]],
+        mo.md("## 3. Side-by-Side Comparison (Base vs Instruct, Never Merged)"),
         _cmp,
     ])
-    mo.vstack(_blocks)
     return
 
 

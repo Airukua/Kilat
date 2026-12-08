@@ -283,51 +283,34 @@ def start_eval_run(config_name: str, ref: str, repo: str) -> EvalRun:
 
 def run_base_eval_phase(
     run: EvalRun,
-    quick: bool = False,
+    limit: Optional[int] = None,
     model_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Evaluate Base checkpoint separately: Validation PPL + shared capability tasks."""
-    import pandas as pd
-
+    """Evaluate Base checkpoint separately via EleutherAI lm-evaluation-harness."""
     target_model = model_id or run.config.models.base_model_id
-    limit = run.config.lm_eval.quick_limit if quick else run.config.lm_eval.full_limit
-    ppl_row = None
-    if run.config.perplexity.eval_base:
-        ppl_row = eval_suite.evaluate_perplexity_on_dataset(target_model, run.config, run.device)
-        append_rows_csv([{"stage": "base", **ppl_row}], run.out / "base_ppl.csv", run.env)
+    eff_limit = run.config.lm_eval.full_limit if limit is None else limit
+    tasks = list(run.config.lm_eval.base_only_tasks) + list(run.config.lm_eval.shared_tasks)
     scores = eval_suite.run_lm_eval_stage(
-        "base", target_model, run.config.lm_eval.shared_tasks, run.config, run.env,
-        run.device, run.out / "base_eval_results.csv", limit, use_chat_template=False,
+        "base", target_model, tasks, run.config, run.env,
+        run.device, run.out / "base_eval_results.csv", eff_limit, use_chat_template=False,
     )
-    return {"model_id": target_model, "ppl": pd.DataFrame([ppl_row]) if ppl_row else None, "scores": scores}
+    return {"model_id": target_model, "scores": scores}
 
 
 def run_instruct_eval_phase(
     run: EvalRun,
-    quick: bool = False,
+    limit: Optional[int] = None,
     model_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Evaluate SFT/Instruct checkpoint separately: shared tasks + IFEval + instruction probes."""
-    import pandas as pd
-
+    """Evaluate SFT/Instruct checkpoint separately via EleutherAI lm-evaluation-harness."""
     target_model = model_id or run.config.models.instruct_model_id
-    limit = run.config.lm_eval.quick_limit if quick else run.config.lm_eval.full_limit
-    ppl_row = None
-    if run.config.perplexity.eval_instruct:
-        ppl_row = eval_suite.evaluate_perplexity_on_dataset(target_model, run.config, run.device)
-        append_rows_csv([{"stage": "instruct", **ppl_row}], run.out / "instruct_ppl.csv", run.env)
+    eff_limit = run.config.lm_eval.full_limit if limit is None else limit
     tasks = list(run.config.lm_eval.shared_tasks) + list(run.config.lm_eval.instruct_only_tasks)
     scores = eval_suite.run_lm_eval_stage(
         "instruct", target_model, tasks, run.config, run.env,
-        run.device, run.out / "instruct_eval_results.csv", limit, use_chat_template=True,
+        run.device, run.out / "instruct_eval_results.csv", eff_limit, use_chat_template=True,
     )
-    probes = eval_suite.run_instruction_probes(target_model, run.config, run.env, run.device, run.out / "instruct_probes.csv")
-    return {
-        "model_id": target_model,
-        "ppl": pd.DataFrame([ppl_row]) if ppl_row else None,
-        "scores": scores,
-        "probes": probes,
-    }
+    return {"model_id": target_model, "scores": scores}
 
 
 def compare_base_vs_instruct(run: EvalRun, base_scores: Any, instruct_scores: Any) -> Any:
