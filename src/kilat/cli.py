@@ -238,6 +238,12 @@ def _cmd_train(args: argparse.Namespace) -> int:
             train_loader, eval_loader = build_dataloaders_from_config(cfg)
             model = KilatTransformer(cfg.model)
 
+        if args.init_from:
+            from kilat.models.loading import init_model_from_checkpoint
+
+            n_loaded, _ = init_model_from_checkpoint(model, args.init_from)
+            if not args.quiet and is_main:
+                print(f"Initialized {n_loaded} weight tensors from '{args.init_from}' (fresh step=0, LR schedule).")
         model = model.to(device)
 
         if not is_distributed_initialized() and apply_auto_micro_batch(cfg, model, device, verbose=is_main):
@@ -627,26 +633,10 @@ def build_parser() -> argparse.ArgumentParser:
         "train",
         help="Run deterministic pre-training from YAML config with preflight Gate 1 & FlightRecorder",
     )
-    p_train.add_argument(
-        "-c",
-        "--config",
-        type=str,
-        required=True,
-        help="Path to MainConfig YAML file",
-    )
-    p_train.add_argument(
-        "--set",
-        "--override",
-        dest="set",
-        action="append",
-        default=[],
-        help="Dot-notation config override (repeatable, e.g. --override training.max_steps=20)",
-    )
-    p_train.add_argument(
-        "--skip-preflight",
-        action=ACTION_STORE_TRUE,
-        help="Skip fast Gate 1 theoretical preflight verification before training",
-    )
+    p_train.add_argument("-c", "--config", type=str, required=True, help="Path to MainConfig YAML file")
+    p_train.add_argument("--init-from", type=str, default=None, help="Load model weights only (fresh step=0/LR)")
+    p_train.add_argument("--set", "--override", dest="set", action="append", default=[], help="Dot-notation config override")
+    p_train.add_argument("--skip-preflight", action=ACTION_STORE_TRUE, help="Skip fast Gate 1 preflight check")
     p_train.add_argument("-q", "--quiet", action=ACTION_STORE_TRUE, help="Suppress banner")
     p_train.set_defaults(handler=_cmd_train)
 

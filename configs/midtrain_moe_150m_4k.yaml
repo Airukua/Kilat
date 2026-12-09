@@ -1,0 +1,103 @@
+# ==============================================================================
+# Kilat Mid-Training & Long-Context Extension: 150M DeepSeekMoE (4096 ctx)
+# ==============================================================================
+# Domains : Natural Science/Edu + Math + Coding + Indonesian (GPT-2 tokenizer)
+# Resume  : Load weights from finished 100B Base checkpoint (reset_dataloader_on_resume: true)
+# ==============================================================================
+
+experiment:
+  name: kilat-moe-150m-midtrain-4k
+  description: 150M DeepSeekMoE Mid-Training (Science, Math, Code, Indonesian) + 4K Context
+  tags: ["moe", "midtrain", "long-context", "science", "math", "code", "indonesian"]
+
+model:
+  vocab_size: 50257
+  n_embd: 384
+  n_layer: 12
+  n_head: 6
+  max_position_embeddings: 4096
+
+  recall_ratio: 0.5
+  latent_dim: 96
+  attn_drop: 0.0
+
+  use_rope: true
+  rope_head_dim: 32
+  rope_base: 100000.0  # Raised from 10k -> 100k for 4096 context extension
+
+  ffn_mode: moe
+  ff_mult: 2.6666666667
+  ffn_dropout: 0.0
+  num_experts: 8
+  active_experts: 2
+  num_shared_experts: 1
+  fine_grained_factor: 1
+  aux_loss_coef: 0.01
+  device_balance_coef: 0.0
+  router_balance_mode: bias_free
+  bias_update_speed: 0.001
+
+  embd_drop: 0.0
+  resid_drop: 0.0
+  pad_token_id: 50256
+  bos_token_id: 50256
+  eos_token_id: 50256
+  tie_word_embeddings: true
+  use_cache: false
+  initializer_range: 0.02
+  norm_eps: 1.0e-6
+  debug_nan_checks: false
+
+tokenizer:
+  tokenizer_type: gpt2
+  tokenizer_name_or_path: gpt2
+  use_fast: true
+  local_files_only: false
+
+dataloader:
+  dataset_format: memmap
+  train_data_path: ./data_midtrain/train_*.npy
+  eval_data_path: ./data_midtrain/val.npy
+  train_batch_size: 16
+  eval_batch_size: 16
+  max_seq_length: 4096
+  truncation: right
+  use_packing: false
+  num_workers: 4
+  pin_memory: true
+  drop_last: true
+  use_distributed_sampler: true
+  distributed_shuffle: true
+
+training:
+  output_dir: ./checkpoints/moe_150m_midtrain_4k
+  resume_from_checkpoint: null
+  reset_dataloader_on_resume: true
+  max_duration_hours: 10.8
+  save_checkpoints: true
+  atomic_checkpoint: true
+  training_mode: steps
+  # 16 * 8 * 4096 = 524,288 tokens/step -> 10,000 steps = ~5.24B tokens
+  max_steps: 10000
+  num_train_epochs: 1
+  warmup_steps: 200
+  learning_rate: 1.0e-4
+  beta1: 0.9
+  beta2: 0.95
+  epsilon: 1.0e-8
+  weight_decay: 0.05
+  gradient_accumulation_steps: 8
+  max_grad_norm: 1.0
+  scheduler_type: wsdlr
+  scheduler_kwargs:
+    num_decay_steps: 4000
+  precision: bf16
+  logging_steps: 50
+  eval_steps: 500
+  eval_max_batches: 100
+  save_steps: 1000
+  save_total_limit: 2
+  early_stopping_patience: 0
+  report_to: "none"
+  run_name: kilat-150m-moe-midtrain-4k
+  seed: 42

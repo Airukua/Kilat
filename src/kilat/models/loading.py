@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
+from typing import Any, Tuple, Union
 
 from kilat.configs.model_config import KilatConfig
 from kilat.models.transformer import KilatTransformer
@@ -85,3 +86,16 @@ def load_model(
     # Move model to target device
     model = model.to(device)
     return model
+
+
+def init_model_from_checkpoint(model: Any, checkpoint_dir: Union[str, Path]) -> Tuple[int, int]:
+    """Load pretrained weights into a fresh model (e.g. 2048->4096 midtrain) without restoring old step/LR."""
+    src_model = KilatTransformer.from_pretrained(str(checkpoint_dir))
+    rope_suffixes = (".cos_cache", ".sin_cache")
+    filtered = {k: v for k, v in src_model.state_dict().items() if not k.endswith(rope_suffixes)}
+    missing, unexpected = model.load_state_dict(filtered, strict=False)
+    bad_missing = [k for k in missing if not k.endswith(rope_suffixes)]
+    if bad_missing or unexpected:
+        raise RuntimeError(f"Weight mismatch loading {checkpoint_dir}: missing={bad_missing}, unexpected={unexpected}")
+    del src_model
+    return len(filtered), len(missing)
