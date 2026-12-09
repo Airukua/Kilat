@@ -240,7 +240,7 @@ If you use Kilat in your research or applications, please cite it using the BibT
   author       = {Rukua, Abdul Wahid},
   title        = {Kilat: Kernelized Lightweight Attention Transformer with Hybrid Macro-Synergy and Sparse MoE},
   year         = {2026},
-  version      = {2.0.4},
+  version      = {2.0.5},
   publisher    = {GitHub},
   journal      = {GitHub repository},
   url          = {https://github.com/Airukua/Kilat},
