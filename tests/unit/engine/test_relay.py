@@ -161,3 +161,14 @@ def test_repeated_syncs_delete_superseded_blobs_but_never_the_current_checkpoint
             api = _LfsApi(head=[], blobs=["w1"])
         with Then("nothing is deleted"):
             assert relay.prune_unreferenced_lfs(api, "me/repo") == 0 and api.deleted == []  # type: ignore[arg-type]
+
+
+def test_pretrain_configs_disable_early_stopping() -> None:
+    import yaml
+
+    with Scenario("unattended pretraining configs never halt on val-loss plateau"):
+        for path in sorted(Path("configs").glob("pretrain_*.yaml")):
+            data = yaml.safe_load(path.read_text(encoding="utf-8"))
+            patience = data.get("training", {}).get("early_stopping_patience")
+            with Then(f"{path.name} has early_stopping_patience disabled"):
+                assert patience in (0, None), f"{path} has early_stopping_patience={patience}"

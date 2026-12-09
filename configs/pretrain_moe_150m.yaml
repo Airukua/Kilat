@@ -98,7 +98,7 @@ training:
   eval_max_batches: 150
   save_steps: 1000
   save_total_limit: 5
-  early_stopping_patience: 10
+  early_stopping_patience: 0
   report_to: "none"
   run_name: kilat-150m-moe-fineweb
   seed: 42

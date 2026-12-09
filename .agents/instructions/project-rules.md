@@ -12,5 +12,6 @@ Enforced automatically: `make check` runs on every Claude Code stop (`.claude/se
 | Benchmarks and training runs never run on the local machine; they run on Colab / molab. Locally: static checks and CPU unit tests only | review |
 | Commit directly to `main`; no feature branches | review |
 | Engineering invariants in `CLAUDE.md` (optimizer before scheduler, `weights_only=True`, atomic checkpoints, ...) | tests, Gate 0 |
+| Unattended pretraining (`configs/pretrain_*.yaml`, `relay.py`) must disable `early_stopping_patience` (`0`/`null`) | `test_relay.py` |
 
 When a rule blocks you, fix the code. Do not raise a ratchet ceiling or add a register entry to get past it.

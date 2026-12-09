@@ -280,7 +280,11 @@ def run_relay(preset: RelayPreset, config_path: Path, *, hf_repo: str, token: st
                 break
             if new_block > block:
                 blocks_done.append(block)
-            elif new_step < steps:  # stopped by the wall-clock budget inside the block
+            elif new_step < steps:  # stopped inside the block
+                rem_h = max_hours - (time.monotonic() - t0) / 3600
+                if rem_h > MIN_LAUNCH_HOURS:
+                    status = "stopped_early"
+                    print(f"⚠️ Training exited at step {new_step:,} with {rem_h:.2f} h remaining.")
                 break
     finally:
         sync.finish()
