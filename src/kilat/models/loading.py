@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import sys
 from pathlib import Path
-from typing import Any, Tuple, Union
+from typing import Any, Optional, Tuple, Union
 
 from kilat.configs.model_config import KilatConfig
 from kilat.models.transformer import KilatTransformer
@@ -88,11 +88,42 @@ def load_model(
     return model
 
 
-def init_model_from_checkpoint(model: Any, checkpoint_dir: Union[str, Path]) -> Tuple[int, int]:
-    """Load pretrained weights into a fresh model (e.g. 2048->4096 midtrain) without restoring old step/LR."""
+def init_model_from_checkpoint(
+    model: Any,
+    checkpoint_dir: Union[str, Path],
+    tokenizer_dir: Optional[Union[str, Path]] = None,
+) -> Tuple[int, int]:
+    """Load pretrained weights into a fresh model (e.g. 2048->4096 + extended vocab) with mean-subword init."""
+    import json
+    import torch
+
     src_model = KilatTransformer.from_pretrained(str(checkpoint_dir))
     rope_suffixes = (".cos_cache", ".sin_cache")
-    filtered = {k: v for k, v in src_model.state_dict().items() if not k.endswith(rope_suffixes)}
+    src_sd = src_model.state_dict()
+    dst_sd = model.state_dict()
+
+    subword_map: dict[str, list[int]] = {}
+    if tokenizer_dir is not None:
+        map_path = Path(tokenizer_dir) / "added_tokens_subwords.json"
+        if map_path.exists():
+            subword_map = json.loads(map_path.read_text(encoding="utf-8"))
+
+    filtered: dict[str, torch.Tensor] = {}
+    for k, v in src_sd.items():
+        if k.endswith(rope_suffixes):
+            continue
+        if k in dst_sd and v.shape != dst_sd[k].shape and v.ndim == 2 and dst_sd[k].size(0) > v.size(0):
+            # Vocab extension: copy base embeddings and init added rows from mean of original subwords.
+            extended = dst_sd[k].clone()
+            extended[: v.size(0)] = v
+            for idx_str, sub_ids in subword_map.items():
+                idx = int(idx_str)
+                if v.size(0) <= idx < extended.size(0) and sub_ids:
+                    extended[idx] = v[sub_ids].mean(dim=0)
+            filtered[k] = extended
+        else:
+            filtered[k] = v
+
     missing, unexpected = model.load_state_dict(filtered, strict=False)
     bad_missing = [k for k in missing if not k.endswith(rope_suffixes)]
     if bad_missing or unexpected:

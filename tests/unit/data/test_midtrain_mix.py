@@ -21,9 +21,11 @@ def test_default_midtrain_sources_cover_required_domains() -> None:
 
 def test_midtrain_4k_config_is_valid_and_disables_early_stopping() -> None:
     cfg = yaml.safe_load(Path("configs/midtrain_moe_150m_4k.yaml").read_text(encoding="utf-8"))
+    assert cfg["model"]["vocab_size"] == 58496
     assert cfg["model"]["max_position_embeddings"] == 4096
     assert cfg["model"]["rope_base"] == 100000.0
     assert cfg["dataloader"]["max_seq_length"] == 4096
+    assert cfg["training"]["max_steps"] == 20000
     assert cfg["training"]["early_stopping_patience"] == 0
 
 
@@ -91,3 +93,27 @@ def test_init_model_from_checkpoint_extends_context_without_rope_mismatch(tmp_pa
     x = torch.randint(0, 64, (1, 32))
     out = mid_model(x)
     assert out.logits.shape == (1, 32, 64)
+
+
+def test_init_model_extends_vocab_with_mean_subword_embeddings(tmp_path: Path) -> None:
+    import torch
+    from kilat.configs import KilatConfig
+    from kilat.models.loading import init_model_from_checkpoint
+    from kilat.models.transformer import KilatTransformer
+
+    base_cfg = KilatConfig(vocab_size=64, n_embd=32, n_layer=2, n_head=2, max_position_embeddings=16, ffn_mode="dense")
+    base_model = KilatTransformer(base_cfg)
+    ckpt_dir = tmp_path / "base_ckpt"
+    base_model.save_pretrained(str(ckpt_dir))
+
+    tok_dir = tmp_path / "tok"
+    tok_dir.mkdir()
+    (tok_dir / "added_tokens_subwords.json").write_text(json.dumps({"64": [2, 4], "65": [1, 3, 5]}), encoding="utf-8")
+
+    ext_cfg = KilatConfig(vocab_size=66, n_embd=32, n_layer=2, n_head=2, max_position_embeddings=32, ffn_mode="dense")
+    ext_model = KilatTransformer(ext_cfg)
+    init_model_from_checkpoint(ext_model, ckpt_dir, tok_dir)
+
+    assert torch.equal(ext_model.wte.weight[:64], base_model.wte.weight)
+    assert torch.allclose(ext_model.wte.weight[64], base_model.wte.weight[[2, 4]].mean(dim=0))
+    assert torch.allclose(ext_model.wte.weight[65], base_model.wte.weight[[1, 3, 5]].mean(dim=0))

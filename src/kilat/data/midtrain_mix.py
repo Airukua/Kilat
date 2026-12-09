@@ -22,11 +22,11 @@ class DomainSource:
 
 
 DEFAULT_MIDTRAIN_SOURCES: Tuple[DomainSource, ...] = (
-    DomainSource("science_edu", "HuggingFaceFW/fineweb-edu", "sample-10BT", "train", "text", 0.35),
-    DomainSource("math", "HuggingFaceTB/finemath", "finemath-4plus", "train", "text", 0.25),
-    DomainSource("coding", "codeparrot/codeparrot-clean", None, "train", "content", 0.20),
-    DomainSource("indonesian_web", "HuggingFaceFW/fineweb-2", "ind_Latn", "train", "text", 0.15),
-    DomainSource("indonesian_wiki", "wikimedia/wikipedia", "20231101.id", "train", "text", 0.05),
+    DomainSource("science_edu", "HuggingFaceFW/fineweb-edu", "sample-10BT", "train", "text", 0.30),
+    DomainSource("math", "HuggingFaceTB/finemath", "finemath-4plus", "train", "text", 0.22),
+    DomainSource("coding", "codeparrot/codeparrot-clean", None, "train", "content", 0.18),
+    DomainSource("indonesian_web", "HuggingFaceFW/fineweb-2", "ind_Latn", "train", "text", 0.22),
+    DomainSource("indonesian_wiki", "wikimedia/wikipedia", "20231101.id", "train", "text", 0.08),
 )
 
 
@@ -130,3 +130,41 @@ def build_midtrain_memmap(
     }
     (output_dir / "midtrain_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
     return meta
+
+
+def extend_gpt2_tokenizer(
+    output_dir: Path,
+    target_vocab_size: int = 58496,
+    sample_docs_per_source: int = 25000,
+    base_tokenizer: str = "gpt2",
+    sources: Sequence[DomainSource] = (DEFAULT_MIDTRAIN_SOURCES[3], DEFAULT_MIDTRAIN_SOURCES[4], DEFAULT_MIDTRAIN_SOURCES[2]),
+    stream_factory: Optional[Callable[[DomainSource], Iterable[str]]] = None,
+) -> Dict[str, Any]:
+    """Extend GPT-2 with top frequent tokens from Indonesian/Code corpora (preserves all 50257 base IDs)."""
+    from itertools import islice
+    from transformers import AutoTokenizer
+
+    base_tok = AutoTokenizer.from_pretrained(base_tokenizer, use_fast=True)
+    base_len = len(base_tok)
+    if target_vocab_size <= base_len:
+        raise ValueError(f"target_vocab_size ({target_vocab_size}) must exceed base vocab ({base_len})")
+    need = target_vocab_size - base_len
+    make_stream = stream_factory or _iter_hf_texts
+
+    corpus = [t for src in sources for t in islice(make_stream(src), sample_docs_per_source)]
+    donor = base_tok.train_new_from_iterator(iter(corpus), vocab_size=target_vocab_size)
+    existing = set(base_tok.get_vocab().keys())
+    candidates = [tok for tok, _ in sorted(donor.get_vocab().items(), key=lambda kv: kv[1]) if tok not in existing]
+    new_tokens = candidates[:need]
+
+    subword_map: Dict[str, List[int]] = {}
+    for tok_str in new_tokens:
+        raw_text = donor.convert_tokens_to_string([tok_str])
+        sub_ids = base_tok.encode(raw_text, add_special_tokens=False)
+        subword_map[str(base_len + len(subword_map))] = sub_ids or [int(base_tok.eos_token_id)]
+
+    base_tok.add_tokens(new_tokens)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    base_tok.save_pretrained(str(output_dir))
+    (output_dir / "added_tokens_subwords.json").write_text(json.dumps(subword_map), encoding="utf-8")
+    return {"base_vocab_size": base_len, "added_tokens": len(new_tokens), "new_vocab_size": len(base_tok)}

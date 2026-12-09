@@ -58,7 +58,7 @@ def _(mo, os):
     hf_token = mo.ui.text(value=os.environ.get("HF_TOKEN", ""), kind="password", label="HF Token (read/write)", full_width=True)
     base_repo = mo.ui.text(value="AiRukua/kilat-150m-moe-checkpoints", label="Repo HF Base Checkpoint", full_width=True)
     out_repo = mo.ui.text(value="AiRukua/kilat-150m-moe-midtrain-4k", label="Repo HF Output Mid-Training", full_width=True)
-    total_b = mo.ui.number(value=5.25, start=0.1, stop=20.0, step=0.25, label="Total token mid-training (Miliar / B)")
+    total_b = mo.ui.number(value=10.5, start=0.1, stop=30.0, step=0.25, label="Total token mid-training (Miliar / B)")
     run_btn = mo.ui.run_button(label="▶ Jalankan Mid-Training 4K (Pull Base + Prep Data + Train + Sync HF)")
     mo.vstack([hf_token, base_repo, out_repo, total_b, run_btn])
     return base_repo, hf_token, out_repo, run_btn, total_b
@@ -72,7 +72,7 @@ def _(base_repo, can_compile, cfg_path, hf_token, mo, out_repo, precision, run_b
 
     from huggingface_hub import HfApi
 
-    from kilat.data.midtrain_mix import build_midtrain_memmap
+    from kilat.data.midtrain_mix import build_midtrain_memmap, extend_gpt2_tokenizer
     from kilat.engine.relay import CheckpointSync, pull_latest_checkpoint
 
     mo.stop(not run_btn.value)
@@ -85,15 +85,19 @@ def _(base_repo, can_compile, cfg_path, hf_token, mo, out_repo, precision, run_b
     base_dir = Path("checkpoints/moe_150m_100b")
     out_dir = Path("checkpoints/moe_150m_midtrain_4k")
     data_dir = Path("data_midtrain")
+    tok_dir = data_dir / "tokenizer"
 
     base_ckpt = pull_latest_checkpoint(api, base_repo.value.strip(), token, base_dir)
     if base_ckpt is None:
         raise FileNotFoundError(f"checkpoint-latest tidak ditemukan di {base_repo.value}")
 
+    if not (tok_dir / "added_tokens_subwords.json").exists():
+        extend_gpt2_tokenizer(tok_dir, target_vocab_size=58496)
+
     if not (data_dir / "midtrain_meta.json").exists():
         total_tok = int(float(total_b.value) * 1_000_000_000)
         val_tok = min(10_000_000, max(1_000_000, total_tok // 100))
-        build_midtrain_memmap(data_dir, total_tokens=total_tok, val_tokens=val_tok)
+        build_midtrain_memmap(data_dir, total_tokens=total_tok, val_tokens=val_tok, tokenizer_name=str(tok_dir))
 
     sync = CheckpointSync(api, out_repo.value.strip(), out_dir)
     sync.start()

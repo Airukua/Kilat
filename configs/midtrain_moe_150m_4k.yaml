@@ -11,7 +11,7 @@ experiment:
   tags: ["moe", "midtrain", "long-context", "science", "math", "code", "indonesian"]
 
 model:
-  vocab_size: 50257
+  vocab_size: 58496  # GPT-2 (50257) + 8239 Indonesian/Code BPE tokens (multiple of 64)
   n_embd: 384
   n_layer: 12
   n_head: 6
@@ -50,9 +50,9 @@ model:
 
 tokenizer:
   tokenizer_type: gpt2
-  tokenizer_name_or_path: gpt2
+  tokenizer_name_or_path: ./data_midtrain/tokenizer
   use_fast: true
-  local_files_only: false
+  local_files_only: true
 
 dataloader:
   dataset_format: memmap
@@ -77,10 +77,10 @@ training:
   save_checkpoints: true
   atomic_checkpoint: true
   training_mode: steps
-  # 16 * 8 * 4096 = 524,288 tokens/step -> 10,000 steps = ~5.24B tokens
-  max_steps: 10000
+  # 16 * 8 * 4096 = 524,288 tokens/step -> 20,000 steps = ~10.49B tokens
+  max_steps: 20000
   num_train_epochs: 1
-  warmup_steps: 200
+  warmup_steps: 400
   learning_rate: 1.0e-4
   beta1: 0.9
   beta2: 0.95
@@ -90,7 +90,7 @@ training:
   max_grad_norm: 1.0
   scheduler_type: wsdlr
   scheduler_kwargs:
-    num_decay_steps: 4000
+    num_decay_steps: 8000
   precision: bf16
   logging_steps: 50
   eval_steps: 500

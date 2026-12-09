@@ -241,7 +241,7 @@ def _cmd_train(args: argparse.Namespace) -> int:
         if args.init_from:
             from kilat.models.loading import init_model_from_checkpoint
 
-            n_loaded, _ = init_model_from_checkpoint(model, args.init_from)
+            n_loaded, _ = init_model_from_checkpoint(model, args.init_from, cfg.tokenizer.tokenizer_name_or_path)
             if not args.quiet and is_main:
                 print(f"Initialized {n_loaded} weight tensors from '{args.init_from}' (fresh step=0, LR schedule).")
         model = model.to(device)
