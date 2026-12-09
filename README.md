@@ -20,7 +20,6 @@
   <a href="#installation">Installation</a> |
   <a href="#train-from-scratch">Train From Scratch</a> |
   <a href="#architecture">Architecture</a> |
-  <a href="#benchmarks">Benchmarks</a> |
   <a href="#pretrained-model">Pretrained Model</a> |
   <a href="https://github.com/Airukua/Kilat/tree/main/docs">Docs</a>
 </p>
@@ -91,7 +90,7 @@ outputs.loss.backward()
 
 ## Pretrained Model
 
-[**`AiRukua/Kilat2.0-150M-MoE-Base`**](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base) is a 151.5M-parameter (66.5M active per token) hybrid MoE base model trained from scratch on 10B tokens of [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) at 2,048-token context (Apache 2.0).
+[**`AiRukua/Kilat2.0-150M-MoE-Base`**](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base) is a 151.5M-parameter (66.5M active per token) hybrid MoE base model pre-trained from scratch on **100B tokens** of [FineWeb-Edu](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu) at 2,048-token context (Apache 2.0). The earlier 10B-token release is archived under revision `10b` (`archive-10b`).
 
 It can be loaded directly with `transformers` without installing `kilat`:
 
@@ -142,32 +141,6 @@ Layer layouts include `macro_synergy` (alternating Decay and MLA layers, used in
 | KV cache at 2,048 tokens | 36.00 MB | **3.01 MB** (12× smaller) |
 | KV cache at 8,192 tokens | 144.00 MB | **12.01 MB** (12× smaller; 4× vs 3:1 GQA) |
 | Associative recall (MQAR, micro suite) | High | **99.76%** |
-
-## Benchmarks
-
-End-to-end training step (forward, backward, fused AdamW) on an NVIDIA RTX PRO 6000 Blackwell (96 GB), BF16, `N=2048, B=16`:
-
-| Model | Total / Active Params | Throughput | MFU (BF16 dense) | Peak VRAM |
-| :--- | :---: | :---: | :---: | :---: |
-| HF Llama-3 (SDPA) | 114.1M / 114.1M | ~113k tok/s | ~15.4% | ~41.0 GB |
-| HF Qwen2 (SDPA) | 114.1M / 114.1M | ~112k tok/s | ~15.2% | ~41.0 GB |
-| HF Mistral (SWA) | 114.1M / 114.1M | ~91k tok/s | ~12.4% | ~43.5 GB |
-| HF GPT-2 | 126.8M / 126.8M | ~86k tok/s | ~13.0% | ~51.0 GB |
-| HF Mixtral (2/8 MoE) | 137.3M / 52.4M | ~130k tok/s | ~8.1% | ~44.6 GB |
-| **Kilat Dense** (`macro_synergy`, chunked CE) | **114.0M / 114.0M** | **~255k tok/s** | **~34.6%** | **~12.5 GB** |
-| **Kilat MoE** (2/8 + 1 shared) | **151.5M / 66.5M** | **~291k tok/s** | **~23.1%** | **~14.8 GB** |
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/Airukua/Kilat/main/images/kilat_vs_hf_blackwell_suite1.png" alt="Kilat vs Hugging Face throughput and VRAM on RTX PRO 6000 Blackwell (BF16)" width="820" />
-</p>
-
-At `N=4096, B=8`, Kilat MoE sustains ~275k tok/s in ~15 GB, compared to HF Mixtral (~127k tok/s, ~45 GB) and HF Llama-3 (~108k tok/s, ~41 GB). Memory efficiency comes from single-pass chunked linear cross-entropy, Triton chunked decay scan, compressed MLA cache, and fused 3D MoE dispatch without gradient checkpointing.
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/Airukua/Kilat/main/images/kilat_vs_hf_blackwell_suite3.jpg" alt="Kilat vs Hugging Face context scaling on RTX PRO 6000 Blackwell (BF16)" width="820" />
-</p>
-
-> **Methodology.** `MFU = 6 × active_params × tok/s ÷ 503.8 TFLOPS` (Blackwell dense BF16 peak, FP32 accumulate; tied `lm_head` counted once, quadratic attention FLOPs excluded). Values marked `~` are read from the benchmark plots as of commit [`8cb9ce1`](https://github.com/Airukua/Kilat/blob/8cb9ce1eb1cac0fbb881235f92216191b46a9ca6/notebooks/kilat_vs_hf_benchmark_marimo.py). Config-driven benchmarks (FineWeb-Edu time-to-quality with a shared tokenizer, CE precision agreement, memory scaling) live in [`benchmarking/`](https://github.com/Airukua/Kilat/tree/main/benchmarking).
 
 ## CLI & Training
 
@@ -226,8 +199,7 @@ Checkpoints are written atomically with a SHA-256 manifest and full RNG state, a
 
 | Item | Status |
 | :--- | :--- |
-| 150M base model (10B tokens) | Released on Hugging Face |
-| 150M MoE (100B tokens, FineWeb-Edu) | Pre-training in progress (relay) |
+| 150M MoE Base ([`Kilat2.0-150M-MoE-Base`](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Base), 100B tokens) | Released on Hugging Face (`10b` archived; Stage 2 Mid-Training 4K upcoming) |
 | 500M MoE (60B tokens, FineWeb-Edu) | Pre-training in progress (relay) |
 | 150M instruct ([`Kilat2.0-150M-MoE-Instruct`](https://huggingface.co/AiRukua/Kilat2.0-150M-MoE-Instruct)) | SFT + RPO-DPO (`notebooks/marimo/samples/instruct_150m_sft_dpo.py`) |
 | Layer layout study (macro vs micro, MLA ratio) | Ongoing in `benchmarking/` |
@@ -268,7 +240,7 @@ If you use Kilat in your research or applications, please cite it using the BibT
   author       = {Rukua, Abdul Wahid},
   title        = {Kilat: Kernelized Lightweight Attention Transformer with Hybrid Macro-Synergy and Sparse MoE},
   year         = {2026},
-  version      = {2.0.2},
+  version      = {2.0.4},
   publisher    = {GitHub},
   journal      = {GitHub repository},
   url          = {https://github.com/Airukua/Kilat},
