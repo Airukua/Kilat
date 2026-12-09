@@ -70,7 +70,7 @@ def _(base_repo, can_compile, cfg_path, hf_token, mo, out_repo, precision, run_b
     import sys
     from pathlib import Path
 
-    from huggingface_hub import HfApi
+    from huggingface_hub import HfApi, snapshot_download
 
     from kilat.data.midtrain_mix import build_midtrain_memmap, extend_gpt2_tokenizer
     from kilat.engine.relay import CheckpointSync, pull_latest_checkpoint
@@ -81,31 +81,45 @@ def _(base_repo, can_compile, cfg_path, hf_token, mo, out_repo, precision, run_b
         raise ValueError("HF Token wajib diisi untuk menarik Base checkpoint dan sync hasil Mid-Training.")
 
     api = HfApi(token=token)
-    api.create_repo(repo_id=out_repo.value.strip(), repo_type="model", private=True, exist_ok=True)
+    out_repo_id = out_repo.value.strip()
+    api.create_repo(repo_id=out_repo_id, repo_type="model", private=True, exist_ok=True)
     base_dir = Path("checkpoints/moe_150m_100b")
     out_dir = Path("checkpoints/moe_150m_midtrain_4k")
     data_dir = Path("data_midtrain")
     tok_dir = data_dir / "tokenizer"
 
-    base_ckpt = pull_latest_checkpoint(api, base_repo.value.strip(), token, base_dir)
-    if base_ckpt is None:
-        raise FileNotFoundError(f"checkpoint-latest tidak ditemukan di {base_repo.value}")
-
-    if not (tok_dir / "added_tokens_subwords.json").exists():
-        extend_gpt2_tokenizer(tok_dir, target_vocab_size=58496)
+    # Multi-session resume: if midtrain already has checkpoint-latest in out_repo, resume from it!
+    mid_ckpt = pull_latest_checkpoint(api, out_repo_id, token, out_dir)
+    if mid_ckpt is not None:
+        if not (tok_dir / "added_tokens_subwords.json").exists():
+            snapshot_download(repo_id=out_repo_id, repo_type="model", token=token,
+                              allow_patterns=["tokenizer/*"], local_dir=str(data_dir))
+        resume_args = [
+            "--set", f"training.resume_from_checkpoint={mid_ckpt}",
+            "--set", "training.reset_dataloader_on_resume=false",
+        ]
+    else:
+        base_ckpt = pull_latest_checkpoint(api, base_repo.value.strip(), token, base_dir)
+        if base_ckpt is None:
+            raise FileNotFoundError(f"checkpoint-latest tidak ditemukan di {base_repo.value}")
+        if not (tok_dir / "added_tokens_subwords.json").exists():
+            extend_gpt2_tokenizer(tok_dir, target_vocab_size=58496)
+            api.upload_folder(repo_id=out_repo_id, repo_type="model", folder_path=str(tok_dir),
+                              path_in_repo="tokenizer", commit_message="Upload extended GPT-2 tokenizer (58496)")
+        resume_args = ["--init-from", str(base_ckpt)]
 
     if not (data_dir / "midtrain_meta.json").exists():
         total_tok = int(float(total_b.value) * 1_000_000_000)
         val_tok = min(10_000_000, max(1_000_000, total_tok // 100))
         build_midtrain_memmap(data_dir, total_tokens=total_tok, val_tokens=val_tok, tokenizer_name=str(tok_dir))
 
-    sync = CheckpointSync(api, out_repo.value.strip(), out_dir)
+    sync = CheckpointSync(api, out_repo_id, out_dir)
     sync.start()
     try:
         cmd = [
             sys.executable, "-m", "kilat.cli", "train",
             "--config", str(cfg_path),
-            "--init-from", str(base_ckpt),
+            *resume_args,
             "--set", "training.auto_micro_batch=true",
             "--set", f"training.precision={precision}",
             "--set", f"training.torch_compile={'true' if can_compile else 'false'}",
