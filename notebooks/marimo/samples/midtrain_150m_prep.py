@@ -50,7 +50,7 @@ def _():
         f"- GPU: {gpu_info} · HF_TOKEN: {'✅' if os.environ.get('HF_TOKEN') else '⚠️ isi di bawah'}\n"
         f"- Config: `{cfg_path}` (`max_steps={cfg.training.max_steps}`, `lr={cfg.training.learning_rate}`)"
     )
-    return can_compile, cfg_path, mo, os, precision
+    return Path, can_compile, cfg_path, mo, os, precision
 
 
 @app.cell
@@ -65,10 +65,9 @@ def _(mo, os):
 
 
 @app.cell
-def _(base_repo, can_compile, cfg_path, hf_token, mo, out_repo, precision, run_btn, total_b):
+def _(Path, base_repo, can_compile, cfg_path, hf_token, mo, out_repo, precision, run_btn, total_b):
     import subprocess
     import sys
-    from pathlib import Path
 
     from huggingface_hub import HfApi, snapshot_download
 
