@@ -132,6 +132,44 @@ def build_midtrain_memmap(
     return meta
 
 
+def _merge_bpe_vocab(
+    base_json: Dict[str, Any],
+    donor_merges: Sequence[Sequence[str] | str],
+    base_tok_encode: Callable[[str], List[int]],
+    donor_decode_token: Callable[[str], str],
+    target_vocab_size: int,
+) -> Tuple[Dict[str, Any], Dict[str, List[int]], int]:
+    """Append non-overlapping donor BPE merges to base_json without altering base IDs or merges."""
+    model = base_json["model"]
+    vocab: Dict[str, int] = dict(model["vocab"])
+    merges: List[Any] = list(model["merges"])
+    base_len = len(vocab)
+    added = 0
+    subword_map: Dict[str, List[int]] = {}
+
+    for entry in donor_merges:
+        if len(vocab) >= target_vocab_size:
+            break
+        pair = entry.split(" ") if isinstance(entry, str) else list(entry)
+        if len(pair) != 2:
+            continue
+        left, right = pair[0], pair[1]
+        merged = left + right
+        if merged in vocab or left not in vocab or right not in vocab:
+            continue
+        new_id = len(vocab)
+        vocab[merged] = new_id
+        merges.append(entry)
+        raw_text = donor_decode_token(merged)
+        sub_ids = base_tok_encode(raw_text)
+        subword_map[str(new_id)] = sub_ids if sub_ids else [vocab[left], vocab[right]]
+        added += 1
+
+    model["vocab"] = vocab
+    model["merges"] = merges
+    return base_json, subword_map, added
+
+
 def extend_gpt2_tokenizer(
     output_dir: Path,
     target_vocab_size: int = 58496,
@@ -140,31 +178,37 @@ def extend_gpt2_tokenizer(
     sources: Sequence[DomainSource] = (DEFAULT_MIDTRAIN_SOURCES[3], DEFAULT_MIDTRAIN_SOURCES[4], DEFAULT_MIDTRAIN_SOURCES[2]),
     stream_factory: Optional[Callable[[DomainSource], Iterable[str]]] = None,
 ) -> Dict[str, Any]:
-    """Extend GPT-2 with top frequent tokens from Indonesian/Code corpora (preserves all 50257 base IDs)."""
+    """Extend GPT-2 via true BPE merge injection (preserves all 50257 base IDs & English merges)."""
     from itertools import islice
-    from transformers import AutoTokenizer
+    from tokenizers import Tokenizer
+    from transformers import AutoTokenizer, PreTrainedTokenizerFast
 
     base_tok = AutoTokenizer.from_pretrained(base_tokenizer, use_fast=True)
     base_len = len(base_tok)
     if target_vocab_size <= base_len:
         raise ValueError(f"target_vocab_size ({target_vocab_size}) must exceed base vocab ({base_len})")
-    need = target_vocab_size - base_len
     make_stream = stream_factory or _iter_hf_texts
 
     corpus = [t for src in sources for t in islice(make_stream(src), sample_docs_per_source)]
     donor = base_tok.train_new_from_iterator(iter(corpus), vocab_size=target_vocab_size)
-    existing = set(base_tok.get_vocab().keys())
-    candidates = [tok for tok, _ in sorted(donor.get_vocab().items(), key=lambda kv: kv[1]) if tok not in existing]
-    new_tokens = candidates[:need]
+    base_json = json.loads(base_tok._tokenizer.to_str())
+    donor_json = json.loads(donor._tokenizer.to_str())
 
-    subword_map: Dict[str, List[int]] = {}
-    for tok_str in new_tokens:
-        raw_text = donor.convert_tokens_to_string([tok_str])
-        sub_ids = base_tok.encode(raw_text, add_special_tokens=False)
-        subword_map[str(base_len + len(subword_map))] = sub_ids or [int(base_tok.eos_token_id)]
-
-    base_tok.add_tokens(new_tokens)
+    merged_json, subword_map, added = _merge_bpe_vocab(
+        base_json=base_json,
+        donor_merges=donor_json["model"]["merges"],
+        base_tok_encode=lambda s: base_tok.encode(s, add_special_tokens=False),
+        donor_decode_token=lambda tok: donor.convert_tokens_to_string([tok]),
+        target_vocab_size=target_vocab_size,
+    )
+    extended_tok = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer.from_str(json.dumps(merged_json)),
+        bos_token=base_tok.bos_token,
+        eos_token=base_tok.eos_token,
+        unk_token=base_tok.unk_token,
+        pad_token=base_tok.pad_token,
+    )
     output_dir.mkdir(parents=True, exist_ok=True)
-    base_tok.save_pretrained(str(output_dir))
+    extended_tok.save_pretrained(str(output_dir))
     (output_dir / "added_tokens_subwords.json").write_text(json.dumps(subword_map), encoding="utf-8")
-    return {"base_vocab_size": base_len, "added_tokens": len(new_tokens), "new_vocab_size": len(base_tok)}
+    return {"base_vocab_size": base_len, "added_tokens": added, "new_vocab_size": len(extended_tok)}

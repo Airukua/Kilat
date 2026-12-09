@@ -117,3 +117,30 @@ def test_init_model_extends_vocab_with_mean_subword_embeddings(tmp_path: Path) -
     assert torch.equal(ext_model.wte.weight[:64], base_model.wte.weight)
     assert torch.allclose(ext_model.wte.weight[64], base_model.wte.weight[[2, 4]].mean(dim=0))
     assert torch.allclose(ext_model.wte.weight[65], base_model.wte.weight[[1, 3, 5]].mean(dim=0))
+
+
+def test_merge_bpe_vocab_injects_real_merges_without_breaking_base() -> None:
+    from tokenizers import Tokenizer, models, pre_tokenizers, decoders
+    from transformers import PreTrainedTokenizerFast
+    from kilat.data.midtrain_mix import _merge_bpe_vocab
+
+    base_vocab = {"<|endoftext|>": 0, "a": 1, "b": 2, "c": 3, "Ġ": 4, "y": 5, "n": 6, "g": 7, "ab": 8}
+    base_merges = [("a", "b")]
+    tok_obj = Tokenizer(models.BPE(vocab=base_vocab, merges=base_merges))
+    tok_obj.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok_obj.decoder = decoders.ByteLevel()
+    base_json = json.loads(tok_obj.to_str())
+
+    donor_merges = [("a", "b"), ("Ġ", "y"), ("Ġy", "a"), ("Ġya", "n"), ("Ġyan", "g")]
+    merged_json, subword_map, added = _merge_bpe_vocab(
+        base_json=base_json,
+        donor_merges=donor_merges,
+        base_tok_encode=lambda s: [1, 2],
+        donor_decode_token=lambda t: t,
+        target_vocab_size=13,
+    )
+    assert added == 4
+    ext_tok = PreTrainedTokenizerFast(tokenizer_object=Tokenizer.from_str(json.dumps(merged_json)))
+    assert ext_tok.encode("ab") == [8]
+    assert ext_tok.encode(" yang") == [12]
+    assert set(subword_map.keys()) == {"9", "10", "11", "12"}
