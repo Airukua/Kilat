@@ -263,6 +263,7 @@ def run_relay(preset: RelayPreset, config_path: Path, *, hf_repo: str, token: st
                 "--set", f"training.resume_from_checkpoint={ckpt if ckpt else 'null'}",
                 "--set", "training.reset_dataloader_on_resume=false",
                 "--set", "training.stop_at_data_end=true",
+                "--set", "training.early_stopping_patience=0",
                 "--set", "training.auto_micro_batch=true",
                 "--set", f"training.max_duration_hours={left_h:.3f}",
                 "--set", f"training.max_steps={steps}",
