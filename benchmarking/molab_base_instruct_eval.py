@@ -3,6 +3,7 @@
 # dependencies = [
 #     "marimo>=0.10.0",
 #     "torchvision",
+#     "accelerate>=0.26.0",
 #     "datasets>=2.18.0,<4.0.0",
 #     "kilat[benchmark,eval]>=2.0.6",
 # ]
