@@ -206,19 +206,31 @@ def run_lm_eval_stage(
             lm._batch_size = group_bs
             if hasattr(lm, "batch_size_per_gpu"):
                 lm.batch_size_per_gpu = group_bs
-            raw = lm_eval.simple_evaluate(
-                model=lm,
-                tasks=tasks,
-                num_fewshot=num_fewshot,
-                batch_size=group_bs,
-                max_batch_size=cfg.models.max_batch_size,
-                limit=limit,
-                apply_chat_template=apply_chat,
-            )
-            peak_gib = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0
-            rows = _extract_lm_eval_rows(raw, stage, model_id, tasks, num_fewshot, group_bs, limit, peak_gib)
-            append_rows_csv(rows, out_csv, env)
-            all_rows.extend(rows)
+            for task_name in tasks:
+                try:
+                    raw = lm_eval.simple_evaluate(
+                        model=lm,
+                        tasks=[task_name],
+                        num_fewshot=num_fewshot,
+                        batch_size=group_bs,
+                        max_batch_size=cfg.models.max_batch_size,
+                        limit=limit,
+                        apply_chat_template=apply_chat,
+                    )
+                    peak_gib = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0
+                    rows = _extract_lm_eval_rows(
+                        raw, stage, model_id, [task_name], num_fewshot, group_bs, limit, peak_gib
+                    )
+                except Exception as exc:
+                    peak_gib = torch.cuda.max_memory_allocated() / 2**30 if device.type == "cuda" else 0.0
+                    rows = [{
+                        "stage": stage, "model_id": model_id, "task": task_name, _SUBTASK_COL: False,
+                        "num_fewshot": num_fewshot, "batch_size": str(group_bs), "metric": "error",
+                        "value": float("nan"), "stderr": None, "limit": limit,
+                        "peak_vram_gib": round(peak_gib, 3), "error": f"{type(exc).__name__}: {exc}",
+                    }]
+                append_rows_csv(rows, out_csv, env)
+                all_rows.extend(rows)
     finally:
         del lm
         _release_vram(device)

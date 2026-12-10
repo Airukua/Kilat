@@ -26,6 +26,17 @@ from kilat.configs import KilatConfig
 from kilat.models.transformer import KilatTransformer
 
 _FEWSHOT = "num_fewshot"
+_MC_BS = "mc_batch_size"
+_BS = "batch_size"
+
+
+def _fake_lm_eval_modules(hflm_cls: Any, eval_fn: Any) -> Dict[str, Any]:
+    lm_mod = types.ModuleType("lm_eval")
+    lm_mod.simple_evaluate = eval_fn  # type: ignore[attr-defined]
+    models_mod = types.ModuleType("lm_eval.models")
+    hf_mod = types.ModuleType("lm_eval.models.huggingface")
+    hf_mod.HFLM = hflm_cls  # type: ignore[attr-defined]
+    return {"lm_eval": lm_mod, "lm_eval.models": models_mod, "lm_eval.models.huggingface": hf_mod}
 
 
 def test_load_eval_suite_config_covers_serious_benchmarks() -> None:
@@ -52,8 +63,8 @@ def test_load_eval_suite_config_covers_serious_benchmarks() -> None:
         load_eval_suite_config(bad)
 
     bad_bs = cfg.to_dict()
-    bad_bs["models"]["mc_batch_size"] = 0
-    with pytest.raises(ValueError, match="mc_batch_size"):
+    bad_bs["models"][_MC_BS] = 0
+    with pytest.raises(ValueError, match=_MC_BS):
         load_eval_suite_config(bad_bs)
 
 
@@ -96,7 +107,7 @@ def test_single_hflm_per_stage_and_separated_base_vs_instruct(tmp_path: Path) ->
             "base_model_id": "fake/base",
             "instruct_model_id": "fake/instruct",
             "trust_remote_code": True,
-            "mc_batch_size": "auto",
+            _MC_BS: "auto",
             "max_batch_size": 32,
             "gen_batch_size": 1,
         },
@@ -118,8 +129,8 @@ def test_single_hflm_per_stage_and_separated_base_vs_instruct(tmp_path: Path) ->
     class _FakeHFLM:
         def __init__(self, **kwargs: Any) -> None:
             hflm_inits.append(kwargs)
-            self._batch_size = kwargs["batch_size"]
-            self.batch_size_per_gpu = kwargs["batch_size"]
+            self._batch_size = kwargs[_BS]
+            self.batch_size_per_gpu = kwargs[_BS]
             self.tokenizer = types.SimpleNamespace(chat_template="{% for m in messages %}{% endfor %}")
 
     def _fake_simple_evaluate(**kwargs: Any) -> Dict[str, Any]:
@@ -138,13 +149,7 @@ def test_single_hflm_per_stage_and_separated_base_vs_instruct(tmp_path: Path) ->
                 res["ifeval"] = {"prompt_level_strict_acc,none": 0.31}
         return {"results": res}
 
-    fake_lm_eval = types.ModuleType("lm_eval")
-    fake_lm_eval.simple_evaluate = _fake_simple_evaluate  # type: ignore[attr-defined]
-    fake_models = types.ModuleType("lm_eval.models")
-    fake_hf = types.ModuleType("lm_eval.models.huggingface")
-    fake_hf.HFLM = _FakeHFLM  # type: ignore[attr-defined]
-
-    with patch.dict(sys.modules, {"lm_eval": fake_lm_eval, "lm_eval.models": fake_models, "lm_eval.models.huggingface": fake_hf}):
+    with patch.dict(sys.modules, _fake_lm_eval_modules(_FakeHFLM, _fake_simple_evaluate)):
         base_out = run_base_eval_phase(run)
         inst_out = run_instruct_eval_phase(run)
 
@@ -153,7 +158,7 @@ def test_single_hflm_per_stage_and_separated_base_vs_instruct(tmp_path: Path) ->
     assert hflm_inits[0]["pretrained"] == "fake/base"
     assert hflm_inits[1]["pretrained"] == "fake/instruct"
     # MC groups use 'auto'; gen groups use 1.
-    bs_by_task = {t: c["batch_size"] for c in eval_calls for t in c["tasks"]}
+    bs_by_task = {t: c[_BS] for c in eval_calls for t in c["tasks"]}
     assert bs_by_task["mmlu"] == "auto"
     assert bs_by_task["gsm8k"] == 1
     assert bs_by_task["ifeval"] == 1
@@ -173,3 +178,42 @@ def test_build_base_instruct_comparison_handles_base_only(tmp_path: Path) -> Non
     i = pd.DataFrame([{"task": "ifeval", "metric": "acc,none", "value": 0.25, "is_subtask": False}])
     out = build_base_instruct_comparison(b, i, tmp_path / "cmp.csv")
     assert set(out["scope"]) == {"base_only", "instruct_only"}
+
+
+def test_single_task_failure_records_error_and_continues(tmp_path: Path) -> None:
+    cfg = load_eval_suite_config({
+        "name": "fault_eval",
+        "output": {"directory": str(tmp_path), "github_repo": "Airukua/Kilat"},
+        "models": {
+            "base_model_id": "fake/base", "instruct_model_id": "fake/inst", "trust_remote_code": True,
+            _MC_BS: "auto", "max_batch_size": 16, "gen_batch_size": 1,
+        },
+        "lm_eval": {
+            "base_only_tasks": [],
+            "shared_tasks": [
+                {"task": "piqa", _FEWSHOT: 0, "kind": "mc"},
+                {"task": "boolq", _FEWSHOT: 0, "kind": "mc"},
+            ],
+            "instruct_only_tasks": [],
+            "full_limit": None,
+        },
+    })
+    run = EvalRun(cfg, {"commit": "test", "config_name": "fault_eval"}, tmp_path, torch.device("cpu"))
+
+    class _FakeHFLM:
+        def __init__(self, **kwargs: Any) -> None:
+            self._batch_size = kwargs[_BS]
+            self.tokenizer = types.SimpleNamespace(chat_template=None)
+
+    def _flaky_eval(**kwargs: Any) -> Dict[str, Any]:
+        if kwargs["tasks"] == ["piqa"]:
+            raise RuntimeError("Dataset scripts are no longer supported, but found piqa.py")
+        return {"results": {"boolq": {"acc,none": 0.61}}}
+
+    with patch.dict(sys.modules, _fake_lm_eval_modules(_FakeHFLM, _flaky_eval)):
+        out = run_base_eval_phase(run)
+
+    df = out["scores"]
+    assert set(df["task"]) == {"piqa", "boolq"}
+    assert "piqa.py" in str(df.loc[df["task"] == "piqa", "error"].iloc[0])
+    assert df.loc[df["task"] == "boolq", "value"].iloc[0] == pytest.approx(0.61)

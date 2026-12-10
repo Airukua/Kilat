@@ -3,7 +3,8 @@
 # dependencies = [
 #     "marimo>=0.10.0",
 #     "torchvision",
-#     "kilat[benchmark,eval] @ git+https://github.com/Airukua/Kilat.git@main",
+#     "datasets>=2.18.0,<4.0.0",
+#     "kilat[benchmark,eval]>=2.0.5",
 # ]
 # ///
 """Kilat Base vs SFT/Instruct Evaluation on molab (100% lm-evaluation-harness)."""
