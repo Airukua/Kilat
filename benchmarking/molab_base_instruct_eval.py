@@ -5,7 +5,7 @@
 #     "torchvision",
 #     "accelerate>=0.26.0",
 #     "datasets>=2.18.0,<4.0.0",
-#     "kilat[benchmark,eval]>=2.0.6",
+#     "kilat[benchmark,eval] @ git+https://github.com/Airukua/Kilat.git@main",
 # ]
 # ///
 """Kilat Base vs SFT/Instruct Evaluation on molab (100% lm-evaluation-harness)."""

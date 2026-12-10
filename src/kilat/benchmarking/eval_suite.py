@@ -183,16 +183,24 @@ def run_lm_eval_stage(
     import lm_eval
     import pandas as pd
     from lm_eval.models.huggingface import HFLM
+    from transformers import AutoModelForCausalLM, AutoTokenizer
 
     dtype = select_eval_dtype(device)
     if device.type == "cuda":
         torch.cuda.empty_cache()
         torch.cuda.reset_peak_memory_stats()
 
-    lm = HFLM(
-        pretrained=model_id,
+    tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=cfg.models.trust_remote_code)
+    hf_model = AutoModelForCausalLM.from_pretrained(
+        model_id,
         trust_remote_code=cfg.models.trust_remote_code,
-        dtype=_dtype_name(dtype),
+        dtype=dtype,
+    ).to(device)
+    hf_model.eval()
+
+    lm = HFLM(
+        pretrained=hf_model,
+        tokenizer=tokenizer,
         device=str(device),
         batch_size=cfg.models.mc_batch_size,
         max_batch_size=cfg.models.max_batch_size,
@@ -232,7 +240,7 @@ def run_lm_eval_stage(
                 append_rows_csv(rows, out_csv, env)
                 all_rows.extend(rows)
     finally:
-        del lm
+        del lm, hf_model
         _release_vram(device)
     return pd.DataFrame(all_rows)
 

@@ -149,14 +149,26 @@ def test_single_hflm_per_stage_and_separated_base_vs_instruct(tmp_path: Path) ->
                 res["ifeval"] = {"prompt_level_strict_acc,none": 0.31}
         return {"results": res}
 
-    with patch.dict(sys.modules, _fake_lm_eval_modules(_FakeHFLM, _fake_simple_evaluate)):
+    class _FakeAutoModel:
+        @staticmethod
+        def from_pretrained(*args: Any, **kwargs: Any) -> Any:
+            return types.SimpleNamespace(to=lambda d: types.SimpleNamespace(eval=lambda: None))
+
+    class _FakeAutoTok:
+        @staticmethod
+        def from_pretrained(*args: Any, **kwargs: Any) -> Any:
+            return types.SimpleNamespace(chat_template="{% for m in messages %}{% endfor %}")
+
+    with (
+        patch.dict(sys.modules, _fake_lm_eval_modules(_FakeHFLM, _fake_simple_evaluate)),
+        patch("transformers.AutoModelForCausalLM", _FakeAutoModel),
+        patch("transformers.AutoTokenizer", _FakeAutoTok),
+    ):
         base_out = run_base_eval_phase(run)
         inst_out = run_instruct_eval_phase(run)
 
     # Model loaded ONCE per stage (2 total: 1 Base + 1 Instruct), never reloaded per task group.
     assert len(hflm_inits) == 2
-    assert hflm_inits[0]["pretrained"] == "fake/base"
-    assert hflm_inits[1]["pretrained"] == "fake/instruct"
     # MC groups use 'auto'; gen groups use 1.
     bs_by_task = {t: c[_BS] for c in eval_calls for t in c["tasks"]}
     assert bs_by_task["mmlu"] == "auto"
@@ -210,7 +222,21 @@ def test_single_task_failure_records_error_and_continues(tmp_path: Path) -> None
             raise RuntimeError("Dataset scripts are no longer supported, but found piqa.py")
         return {"results": {"boolq": {"acc,none": 0.61}}}
 
-    with patch.dict(sys.modules, _fake_lm_eval_modules(_FakeHFLM, _flaky_eval)):
+    class _FakeAutoModel:
+        @staticmethod
+        def from_pretrained(*args: Any, **kwargs: Any) -> Any:
+            return types.SimpleNamespace(to=lambda d: types.SimpleNamespace(eval=lambda: None))
+
+    class _FakeAutoTok:
+        @staticmethod
+        def from_pretrained(*args: Any, **kwargs: Any) -> Any:
+            return types.SimpleNamespace(chat_template=None)
+
+    with (
+        patch.dict(sys.modules, _fake_lm_eval_modules(_FakeHFLM, _flaky_eval)),
+        patch("transformers.AutoModelForCausalLM", _FakeAutoModel),
+        patch("transformers.AutoTokenizer", _FakeAutoTok),
+    ):
         out = run_base_eval_phase(run)
 
     df = out["scores"]
