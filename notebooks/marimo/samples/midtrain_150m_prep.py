@@ -2,7 +2,7 @@
 # requires-python = ">=3.10"
 # dependencies = [
 #     "marimo>=0.10.0",
-#     "kilat>=2.0.5",
+#     "kilat>=2.0.6",
 #     "datasets>=2.18.0",
 #     "tokenizers>=0.20.0",
 #     "safetensors>=0.4.0",
