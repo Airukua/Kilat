@@ -19,11 +19,13 @@ try:
     import torchvision  # noqa: F401
 except Exception:
     # Molab's uv venv can pair a new torch with an older system torchvision (operator torchvision::nms error).
+    import transformers.utils as _tf_utils
     import transformers.utils.import_utils as _tf_import_utils
 
     for _mod in [k for k in sys.modules if k == "torchvision" or k.startswith("torchvision.")]:
         sys.modules.pop(_mod, None)
-    _tf_import_utils._torchvision_available = False
+    _tf_import_utils.is_torchvision_available = lambda: False  # type: ignore[assignment]
+    _tf_utils.is_torchvision_available = _tf_import_utils.is_torchvision_available  # type: ignore[assignment]
 
 from kilat.benchmarking import arms, component_numerics, eval_suite, loss_ablation, mqar_benchmark, plots, stability
 from kilat.benchmarking.benchmark_config import BenchmarkConfig, fetch_benchmark_config, load_benchmark_config
